@@ -33,8 +33,7 @@ public class DatabaseMigrator
             _logger.LogDebug("Initializing migration from MariaDB to SQL Server");
             _logger.LogDebug("Migration config - BatchSize: {BatchSize}, MaxConcurrency: {MaxConcurrency}, Parallel: {Parallel}",
                 _config.Migration.BatchSize, _config.Migration.MaxConcurrency, _config.Migration.EnableParallelMigration);
-            _state.Status = "Running";
-            _state.StartedAt = DateTime.UtcNow;
+            UpdateMigrationStatus("Running", DateTime.UtcNow);
             await SaveMigrationStateAsync();
             _logger.LogDebug("Migration state initialized and saved");
 
@@ -42,8 +41,7 @@ public class DatabaseMigrator
             _logger.LogDebug("Table discovery completed. Found {TableCount} tables for migration", tables.Count);
             _logger.LogDebug("Tables to migrate: {TableNames}", string.Join(", ", tables.Select(t => $"{t.Schema}.{t.Name}")));
 
-            // Include both valid tables and skipped tables in total count
-            _state.TotalTablesToProcess = tables.Count + _state.SkippedTables.Count;
+            UpdateTotalTablesToProcess(tables.Count);
 
             if (_config.Migration.EnableParallelMigration)
             {
@@ -56,9 +54,7 @@ public class DatabaseMigrator
 
             await EnableConstraintsGloballyAsync(cancellationToken);
 
-            _state.Status = "Completed";
-            _state.CompletedAt = DateTime.UtcNow;
-            _state.ElapsedTime = _state.CompletedAt.Value - _state.StartedAt;
+            CompleteMigration();
             await SaveMigrationStateAsync();
 
             _logger.LogDebug("Migration process completed successfully");
@@ -78,7 +74,7 @@ public class DatabaseMigrator
                 _logger.LogWarning(constraintEx, "Failed to re-enable constraints after migration failure");
             }
 
-            _state.Status = "Failed";
+            UpdateMigrationStatus("Failed");
             await SaveMigrationStateAsync();
             return false;
         }
@@ -104,7 +100,6 @@ public class DatabaseMigrator
             {
                 _logger.LogDebug("Table {TableName} filtered out by whitelist/blacklist configuration", tableName);
 
-                // Add filtered table to skipped list
                 var skippedTable = new TableInfo { Name = tableName, Schema = "unknown" };
                 AddToSkipped(skippedTable, "Filtered by whitelist/blacklist configuration");
                 continue;
@@ -115,7 +110,6 @@ public class DatabaseMigrator
             {
                 _logger.LogWarning("Table {TableName} not found in SQL Server, skipping", tableName);
 
-                // Add missing table to skipped list
                 var skippedTable = new TableInfo { Name = tableName, Schema = "unknown" };
                 AddToSkipped(skippedTable, "Table not found in SQL Server");
                 continue;
@@ -232,7 +226,7 @@ public class DatabaseMigrator
             var maxLength = reader.IsDBNull(3) ? (int?)null : Convert.ToInt32(reader.GetValue(3));
             var precision = reader.IsDBNull(4) ? (byte?)null : Convert.ToByte(reader.GetValue(4));
             var scale = reader.IsDBNull(5) ? (byte?)null : Convert.ToByte(reader.GetValue(5));
-            var isIdentity = SafeToInt(reader.GetValue(6)) == 1;
+            var isIdentity = !reader.IsDBNull(6) && Convert.ToBoolean(reader.GetValue(6));
             columns.Add(new ColumnInfo
             {
                 Name = columnName,
@@ -247,11 +241,6 @@ public class DatabaseMigrator
         }
 
         return columns;
-    }
-
-    int SafeToInt(object val)
-    {
-        return val == DBNull.Value ? 0 : Convert.ToInt32(val);
     }
 
     private async Task<HashSet<string>> GetAvailableMariaDbColumnsAsync(MySqlConnection connection, string tableName,
@@ -288,14 +277,6 @@ public class DatabaseMigrator
         return Convert.ToInt64(result);
     }
 
-
-    private static string CreateProgressBar(int percentage, int width = 20)
-    {
-        var filled = (int)(width * percentage / 100.0);
-        var bar = new string('█', filled) + new string('░', width - filled);
-        return $"[{bar}]";
-    }
-
     private async Task MigrateTablesParallelAsync(List<TableInfo> tables, CancellationToken cancellationToken)
     {
         var semaphore = new SemaphoreSlim(_config.Migration.MaxConcurrency, _config.Migration.MaxConcurrency);
@@ -329,8 +310,12 @@ public class DatabaseMigrator
     private async Task MigrateTableAsync(TableInfo table, CancellationToken cancellationToken)
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        var currentIndex = _state.CompletedTables.Count + _state.FailedTables.Count + _state.SkippedTables.Count + 1;
-        var totalTables = _state.TotalTablesToProcess;
+        int currentIndex, totalTables;
+        lock (_state)
+        {
+            currentIndex = _state.CompletedTables.Count + _state.FailedTables.Count + _state.SkippedTables.Count + 1;
+            totalTables = _state.TotalTablesToProcess;
+        }
 
         try
         {
@@ -340,16 +325,13 @@ public class DatabaseMigrator
             _logger.LogDebug("Table {TableName} has {ColumnCount} columns: {ColumnNames}",
                 table.Name, table.Columns.Count, string.Join(", ", table.Columns.Select(c => c.Name)));
 
-            // Track current table in multithreaded environment
             lock (_state)
             {
-                _state.CurrentTable = table.Name; // Legacy support
                 if (!_state.CurrentTables.Contains(table.Name))
                 {
                     _state.CurrentTables.Add(table.Name);
                 }
 
-                // Initialize table progress tracking
                 _state.TableProgress[table.Name] = new TableProgress
                 {
                     TableName = table.Name,
@@ -394,8 +376,17 @@ public class DatabaseMigrator
                 await DisableConstraintsGloballyAsync(sqlConnection, cancellationToken);
                 _logger.LogDebug("Disabled constraints for table {TableName}", table.Name);
 
+                var truncateStart = DateTime.UtcNow;
                 await TruncateTableAsync(sqlConnection, transaction, table, cancellationToken);
-                _logger.LogDebug("Truncated table {Schema}.{TableName}", table.Schema, table.Name);
+                var truncateDuration = DateTime.UtcNow - truncateStart;
+                _logger.LogDebug("Truncated table {Schema}.{TableName} in {Duration}ms",
+                    table.Schema, table.Name, truncateDuration.TotalMilliseconds);
+
+                if (truncateDuration.TotalSeconds > 5)
+                {
+                    _logger.LogWarning("Slow truncation detected for {TableName}: {Duration}s - possible locking issue",
+                        table.Name, truncateDuration.TotalSeconds);
+                }
 
                 await MigrateTableDataAsync(mariaConnection, sqlConnection, transaction, table, cancellationToken);
                 _logger.LogDebug("Completed data migration for table {Schema}.{TableName}", table.Schema, table.Name);
@@ -414,7 +405,7 @@ public class DatabaseMigrator
                             table.Schema, table.Name, stopwatch.Elapsed);
 
                         AddToCompleted(table, stopwatch.Elapsed);
-                        _state.TotalRowsMigrated += table.RowCount;
+                        IncrementTotalRowsMigrated(table.RowCount);
                         await SaveMigrationStateAsync();
                         return;
                     }
@@ -431,7 +422,7 @@ public class DatabaseMigrator
                             table.Schema, table.Name, stopwatch.Elapsed);
 
                         AddToCompleted(table, stopwatch.Elapsed);
-                        _state.TotalRowsMigrated += table.RowCount;
+                        IncrementTotalRowsMigrated(table.RowCount);
                         await SaveMigrationStateAsync();
                         return;
                     }
@@ -448,7 +439,7 @@ public class DatabaseMigrator
                         table.Schema, table.Name, stopwatch.Elapsed);
 
                     AddToCompleted(table, stopwatch.Elapsed);
-                    _state.TotalRowsMigrated += table.RowCount;
+                    IncrementTotalRowsMigrated(table.RowCount);
                     await SaveMigrationStateAsync();
                     return;
                 }
@@ -471,7 +462,7 @@ public class DatabaseMigrator
                     table.Schema, table.Name, stopwatch.Elapsed);
 
                 AddToCompleted(table, stopwatch.Elapsed);
-                _state.TotalRowsMigrated += table.RowCount;
+                IncrementTotalRowsMigrated(table.RowCount);
                 await SaveMigrationStateAsync();
             }
             catch (Exception)
@@ -527,12 +518,12 @@ public class DatabaseMigrator
 
     private static bool IsDeadlockException(Exception ex)
     {
-        return ex is SqlException sqlEx && sqlEx.Number == 1205; // Deadlock error number
+        return ex is SqlException { Number: 1205 };
     }
 
     private async Task ExecuteWithDeadlockRetryAsync(Func<Task> operation, string operationName, int maxRetries = 3)
     {
-        for (int attempt = 1; attempt <= maxRetries; attempt++)
+        for (var attempt = 1; attempt <= maxRetries; attempt++)
         {
             try
             {
@@ -547,30 +538,8 @@ public class DatabaseMigrator
                 await Task.Delay(delay);
             }
         }
-
-        // Final attempt without catching deadlock
+        
         await operation();
-    }
-
-    private async Task<T> ExecuteWithDeadlockRetryAsync<T>(Func<Task<T>> operation, string operationName, int maxRetries = 3)
-    {
-        for (int attempt = 1; attempt <= maxRetries; attempt++)
-        {
-            try
-            {
-                return await operation();
-            }
-            catch (Exception ex) when (IsDeadlockException(ex) && attempt < maxRetries)
-            {
-                var delay = TimeSpan.FromMilliseconds(Random.Shared.Next(100, 1000) * attempt);
-                _logger.LogWarning("Deadlock detected in {Operation}, attempt {Attempt}/{MaxRetries}. Retrying in {Delay}ms...",
-                    operationName, attempt, maxRetries, delay.TotalMilliseconds);
-                await Task.Delay(delay);
-            }
-        }
-
-        // Final attempt without catching deadlock
-        return await operation();
     }
 
     private async Task SetContextInfo(SqlConnection sqlConnection, SqlTransaction transaction)
@@ -817,8 +786,7 @@ public class DatabaseMigrator
             _ => typeof(string)
         };
     }
-
-
+    
     private async Task ExecuteParameterizedBatchAsync(SqlConnection connection, SqlTransaction transaction,
         string insertQuery,
         string[] columnNames, List<ColumnInfo> columns, List<object[]> batch, CancellationToken cancellationToken)
@@ -1068,6 +1036,8 @@ public class DatabaseMigrator
         }
     }
 
+    
+    
     private bool ShouldSkipTable(string tableName)
     {
         var whitelisted = _config.Migration.WhitelistedTables;
@@ -1093,8 +1063,12 @@ public class DatabaseMigrator
 
     private bool IsTableCompleted(string tableName)
     {
-        return _config.Migration.ResumeMode &&
-               _state.CompletedTables.Any(t => t.TableName == tableName);
+        if (!_config.Migration.ResumeMode) return false;
+
+        lock (_state)
+        {
+            return _state.CompletedTables.Any(t => t.TableName == tableName);
+        }
     }
 
     private void AddToCompleted(TableInfo table, TimeSpan duration)
@@ -1113,38 +1087,9 @@ public class DatabaseMigrator
             _state.CurrentTables.Remove(table.Name);
         }
     }
-
-    private void AddToFailed(TableInfo table, string error, TimeSpan duration)
-    {
-        lock (_state)
-        {
-            _state.FailedTables.Add(new TableStatus
-            {
-                TableName = table.Name,
-                Schema = table.Schema,
-                ErrorMessage = error,
-                RowCount = table.RowCount,
-                Duration = duration
-            });
-
-            // Remove from current tables list
-            _state.CurrentTables.Remove(table.Name);
-        }
-    }
-
-    private void AddToSkipped(TableInfo table, string reason)
-    {
-        _state.SkippedTables.Add(new TableStatus
-        {
-            TableName = table.Name,
-            Schema = table.Schema,
-            ErrorMessage = reason
-        });
-    }
-
+    
     private void LoadMigrationState()
     {
-        // Only load existing state if resume mode is enabled
         if (!_config.Migration.ResumeMode)
         {
             _logger.LogDebug("Resume mode disabled, starting with fresh migration state");
@@ -1176,7 +1121,28 @@ public class DatabaseMigrator
     {
         try
         {
-            var json = JsonSerializer.Serialize(_state, typeof(MigrationState),
+            MigrationState stateSnapshot;
+            lock (_state)
+            {
+                // Create a deep copy to avoid race conditions during serialization
+                stateSnapshot = new MigrationState
+                {
+                    MigrationId = _state.MigrationId,
+                    StartedAt = _state.StartedAt,
+                    CompletedAt = _state.CompletedAt,
+                    Status = _state.Status,
+                    CompletedTables = new List<TableStatus>(_state.CompletedTables),
+                    FailedTables = new List<TableStatus>(_state.FailedTables),
+                    SkippedTables = new List<TableStatus>(_state.SkippedTables),
+                    CurrentTables = new List<string>(_state.CurrentTables),
+                    TableProgress = new Dictionary<string, TableProgress>(_state.TableProgress),
+                    TotalRowsMigrated = _state.TotalRowsMigrated,
+                    ElapsedTime = _state.ElapsedTime,
+                    TotalTablesToProcess = _state.TotalTablesToProcess
+                };
+            }
+
+            var json = JsonSerializer.Serialize(stateSnapshot, typeof(MigrationState),
                 new JsonSerializerOptions { WriteIndented = true });
             await File.WriteAllTextAsync(_stateFilePath, json);
         }
@@ -1188,19 +1154,102 @@ public class DatabaseMigrator
 
     private void LogMigrationSummary()
     {
-        _logger.LogInformation("=== Migration Summary ===");
-        _logger.LogInformation("✓ Completed: {CompletedCount} tables", _state.CompletedTables.Count);
-        _logger.LogInformation("✗ Failed: {FailedCount} tables", _state.FailedTables.Count);
-        _logger.LogInformation("⊘ Skipped: {SkippedCount} tables", _state.SkippedTables.Count);
-        _logger.LogInformation("📊 Total rows migrated: {TotalRows:N0}", _state.TotalRowsMigrated);
-        _logger.LogInformation("⏱️ Total time: {Duration}", _state.ElapsedTime);
+        int completedCount, failedCount, skippedCount;
+        long totalRowsMigrated;
+        TimeSpan elapsedTime;
+        List<TableStatus> failedTablesCopy;
 
-        if (_state.FailedTables.Count == 0) return;
+        lock (_state)
+        {
+            completedCount = _state.CompletedTables.Count;
+            failedCount = _state.FailedTables.Count;
+            skippedCount = _state.SkippedTables.Count;
+            totalRowsMigrated = _state.TotalRowsMigrated;
+            elapsedTime = _state.ElapsedTime;
+            failedTablesCopy = new List<TableStatus>(_state.FailedTables);
+        }
+
+        _logger.LogInformation("=== Migration Summary ===");
+        _logger.LogInformation("✓ Completed: {CompletedCount} tables", completedCount);
+        _logger.LogInformation("✗ Failed: {FailedCount} tables", failedCount);
+        _logger.LogInformation("⊘ Skipped: {SkippedCount} tables", skippedCount);
+        _logger.LogInformation("📊 Total rows migrated: {TotalRows:N0}", totalRowsMigrated);
+        _logger.LogInformation("⏱️ Total time: {Duration}", elapsedTime);
+
+        if (failedCount == 0) return;
         _logger.LogWarning("Failed tables:");
-        foreach (var failed in _state.FailedTables)
+        foreach (var failed in failedTablesCopy)
         {
             _logger.LogWarning("  - {Schema}.{TableName}: {Error}", failed.Schema, failed.TableName,
                 failed.ErrorMessage);
+        }
+    }
+    
+    private void AddToFailed(TableInfo table, string error, TimeSpan duration)
+    {
+        lock (_state)
+        {
+            _state.FailedTables.Add(new TableStatus
+            {
+                TableName = table.Name,
+                Schema = table.Schema,
+                ErrorMessage = error,
+                RowCount = table.RowCount,
+                Duration = duration
+            });
+            
+            _state.CurrentTables.Remove(table.Name);
+        }
+    }
+
+    private void AddToSkipped(TableInfo table, string reason)
+    {
+        lock (_state)
+        {
+            _state.SkippedTables.Add(new TableStatus
+            {
+                TableName = table.Name,
+                Schema = table.Schema,
+                ErrorMessage = reason
+            });
+        }
+    }
+    
+    private void UpdateMigrationStatus(string status, DateTime? startedAt = null)
+    {
+        lock (_state)
+        {
+            _state.Status = status;
+            if (startedAt.HasValue)
+            {
+                _state.StartedAt = startedAt.Value;
+            }
+        }
+    }
+
+    private void CompleteMigration()
+    {
+        lock (_state)
+        {
+            _state.Status = "Completed";
+            _state.CompletedAt = DateTime.UtcNow;
+            _state.ElapsedTime = _state.CompletedAt.Value - _state.StartedAt;
+        }
+    }
+
+    private void UpdateTotalTablesToProcess(int validTableCount)
+    {
+        lock (_state)
+        {
+            _state.TotalTablesToProcess = validTableCount + _state.SkippedTables.Count;
+        }
+    }
+
+    private void IncrementTotalRowsMigrated(long rowCount)
+    {
+        lock (_state)
+        {
+            _state.TotalRowsMigrated += rowCount;
         }
     }
 }

@@ -15,8 +15,6 @@ public class StatusLogger
     {
         _logger = logger;
         _stateFilePath = config.Migration.StateFile;
-
-        // Start timer to log status every 5 seconds
         _timer = new Timer(LogStatus, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
     }
 
@@ -46,67 +44,58 @@ public class StatusLogger
             // Show actual processed vs original total discovered
             var actualTotal = Math.Max(total, processed); // Handle case where total is incorrect
 
-            // Handle current tables for multithreaded migration with detailed progress
+            // Main status line without current tables
+            _logger.LogInformation("Migration Status: {Progress}% ({Processed}/{Total}) | ✓ {Completed} ✗ {Failed} ⊘ {Skipped} | Elapsed: {Elapsed} | Rows: {TotalRows:N0}",
+                progress, processed, actualTotal, completed, failed, skipped, elapsed.ToString(@"hh\:mm\:ss"), migrationState.TotalRowsMigrated);
+
+            // Current tables with detailed progress on separate lines
             var currentTables = migrationState.CurrentTables ?? new List<string>();
             var tableProgress = migrationState.TableProgress ?? new Dictionary<string, TableProgress>();
 
-            string currentDisplay;
-            if (currentTables.Count == 0)
+            // Clean up stale entries - remove tables that haven't been updated in 30 seconds
+            var staleThreshold = DateTime.UtcNow.AddSeconds(-30);
+            var staleTables = tableProgress
+                .Where(kvp => kvp.Value.LastUpdated < staleThreshold)
+                .Select(kvp => kvp.Key)
+                .ToList();
+
+            foreach (var staleTable in staleTables)
             {
-                currentDisplay = "None";
-            }
-            else if (currentTables.Count == 1)
-            {
-                var tableName = currentTables[0];
-                if (tableProgress.ContainsKey(tableName))
-                {
-                    var progress_info = tableProgress[tableName];
-                    currentDisplay = $"{tableName} ({progress_info.PercentageComplete}%)";
-                }
-                else
-                {
-                    currentDisplay = tableName;
-                }
-            }
-            else if (currentTables.Count <= 3)
-            {
-                var tableDetails = currentTables.Select(tableName =>
-                {
-                    if (tableProgress.ContainsKey(tableName))
-                    {
-                        var progress_info = tableProgress[tableName];
-                        return $"{tableName} ({progress_info.PercentageComplete}%)";
-                    }
-                    return tableName;
-                });
-                currentDisplay = string.Join(", ", tableDetails);
-            }
-            else
-            {
-                var firstTwo = currentTables.Take(2).Select(tableName =>
-                {
-                    if (tableProgress.ContainsKey(tableName))
-                    {
-                        var progress_info = tableProgress[tableName];
-                        return $"{tableName} ({progress_info.PercentageComplete}%)";
-                    }
-                    return tableName;
-                });
-                currentDisplay = $"{string.Join(", ", firstTwo)}, +{currentTables.Count - 2} more";
+                currentTables.Remove(staleTable);
             }
 
-            Console.WriteLine($"Migration Status: {progress}% ({processed}/{actualTotal}) | " +
-                             $"✓ {completed} ✗ {failed} ⊘ {skipped} | " +
-                             $"Current: {currentDisplay} | " +
-                             $"Elapsed: {elapsed:hh\\:mm\\:ss} | " +
-                             $"Rows: {migrationState.TotalRowsMigrated:N0}");
+            if (currentTables.Count > 0)
+            {
+                foreach (var tableName in currentTables.OrderBy(t => t))
+                {
+                    if (tableProgress.ContainsKey(tableName))
+                    {
+                        var progressInfo = tableProgress[tableName];
+                        var processedRows = progressInfo.ProcessedRows;
+                        var totalRows = progressInfo.TotalRows;
+                        var percentage = progressInfo.PercentageComplete;
+
+                        // Create a simple progress bar
+                        var barWidth = 20;
+                        var filledWidth = (int)(barWidth * percentage / 100.0);
+                        var progressBar = new string('█', filledWidth) + new string('░', barWidth - filledWidth);
+
+                        _logger.LogInformation("    {TableName}: [{ProgressBar}] {Percentage}% ({ProcessedRows:N0}/{TotalRows:N0})",
+                            tableName, progressBar, percentage, processedRows, totalRows);
+                    }
+                    else
+                    {
+                        _logger.LogInformation("    {TableName}: [░░░░░░░░░░░░░░░░░░░░] 0% (starting...)", tableName);
+                    }
+                }
+            }
         }
         catch
         {
             // Ignore errors in status logging
         }
     }
-
+    
     public void Dispose()
     {
         _disposed = true;

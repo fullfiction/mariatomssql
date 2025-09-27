@@ -68,8 +68,7 @@ class Program
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Fatal error: {ex.Message}");
-            Console.WriteLine($"Details: {ex}");
+            Log.Fatal(ex, "Fatal error occurred during migration");
             return 1;
         }
     }
@@ -110,9 +109,9 @@ class Program
     {
         var options = new CommandLineOptions();
 
-        for (int i = 0; i < args.Length; i++)
+        foreach (var t in args)
         {
-            switch (args[i].ToLower())
+            switch (t.ToLower())
             {
                 case "--help":
                 case "-h":
@@ -150,12 +149,6 @@ class Program
         Console.WriteLine("Configuration:");
         Console.WriteLine("  Edit appsettings.json to configure database connections and migration settings");
         Console.WriteLine();
-        Console.WriteLine("Features:");
-        Console.WriteLine("  • High-performance parallel migration");
-        Console.WriteLine("  • Native SQL Server IDENTITY_INSERT support");
-        Console.WriteLine("  • Automatic data type conversion");
-        Console.WriteLine("  • Resume capability for large migrations");
-        Console.WriteLine("  • Comprehensive logging and progress tracking");
     }
 
     static void ShowStatus(string stateFile)
@@ -183,21 +176,20 @@ class Program
             if (state.CompletedAt.HasValue)
                 Console.WriteLine($"Completed: {state.CompletedAt:yyyy-MM-dd HH:mm:ss} UTC");
             Console.WriteLine($"Duration: {state.ElapsedTime}");
-            Console.WriteLine($"Current Table: {state.CurrentTable ?? "None"}");
+            var currentTables = state.CurrentTables?.Count > 0 ? string.Join(", ", state.CurrentTables) : "None";
+            Console.WriteLine($"Current Tables: {currentTables}");
             Console.WriteLine();
             Console.WriteLine($"✓ Completed: {state.CompletedTables.Count} tables");
             Console.WriteLine($"✗ Failed: {state.FailedTables.Count} tables");
             Console.WriteLine($"⊘ Skipped: {state.SkippedTables.Count} tables");
             Console.WriteLine($"📊 Total rows migrated: {state.TotalRowsMigrated:N0}");
 
-            if (state.FailedTables.Any())
+            if (state.FailedTables.Count == 0) return;
+            Console.WriteLine();
+            Console.WriteLine("Failed tables:");
+            foreach (var failed in state.FailedTables)
             {
-                Console.WriteLine();
-                Console.WriteLine("Failed tables:");
-                foreach (var failed in state.FailedTables)
-                {
-                    Console.WriteLine($"  - {failed.Schema}.{failed.TableName}: {failed.ErrorMessage}");
-                }
+                Console.WriteLine($"  - {failed.Schema}.{failed.TableName}: {failed.ErrorMessage}");
             }
         }
         catch (Exception ex)
