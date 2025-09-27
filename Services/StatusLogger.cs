@@ -37,22 +37,17 @@ public class StatusLogger
             var processed = completed + failed + skipped;
             var total = migrationState.TotalTablesToProcess;
 
-            // Fix percentage calculation - ensure it doesn't exceed 100%
             var progress = total > 0 ? Math.Min(100, processed * 100 / total) : 0;
             var elapsed = DateTime.UtcNow - migrationState.StartedAt;
 
-            // Show actual processed vs original total discovered
-            var actualTotal = Math.Max(total, processed); // Handle case where total is incorrect
+            var actualTotal = Math.Max(total, processed);
 
-            // Main status line without current tables
             _logger.LogInformation("Migration Status: {Progress}% ({Processed}/{Total}) | ✓ {Completed} ✗ {Failed} ⊘ {Skipped} | Elapsed: {Elapsed} | Rows: {TotalRows:N0}",
                 progress, processed, actualTotal, completed, failed, skipped, elapsed.ToString(@"hh\:mm\:ss"), migrationState.TotalRowsMigrated);
 
-            // Current tables with detailed progress on separate lines
-            var currentTables = migrationState.CurrentTables ?? new List<string>();
+            var currentTables = new List<string>(migrationState.CurrentTables ?? new List<string>());
             var tableProgress = migrationState.TableProgress ?? new Dictionary<string, TableProgress>();
 
-            // Clean up stale entries - remove tables that haven't been updated in 30 seconds
             var staleThreshold = DateTime.UtcNow.AddSeconds(-30);
             var staleTables = tableProgress
                 .Where(kvp => kvp.Value.LastUpdated < staleThreshold)
@@ -64,29 +59,25 @@ public class StatusLogger
                 currentTables.Remove(staleTable);
             }
 
-            if (currentTables.Count > 0)
+            if (currentTables.Count <= 0) return;
+            foreach (var tableName in currentTables.OrderBy(t => t))
             {
-                foreach (var tableName in currentTables.OrderBy(t => t))
+                if (tableProgress.TryGetValue(tableName, out var progressInfo))
                 {
-                    if (tableProgress.ContainsKey(tableName))
-                    {
-                        var progressInfo = tableProgress[tableName];
-                        var processedRows = progressInfo.ProcessedRows;
-                        var totalRows = progressInfo.TotalRows;
-                        var percentage = progressInfo.PercentageComplete;
+                    var processedRows = progressInfo.ProcessedRows;
+                    var totalRows = progressInfo.TotalRows;
+                    var percentage = progressInfo.PercentageComplete;
 
-                        // Create a simple progress bar
-                        var barWidth = 20;
-                        var filledWidth = (int)(barWidth * percentage / 100.0);
-                        var progressBar = new string('█', filledWidth) + new string('░', barWidth - filledWidth);
+                    var barWidth = 20;
+                    var filledWidth = (int)(barWidth * percentage / 100.0);
+                    var progressBar = new string('█', filledWidth) + new string('░', barWidth - filledWidth);
 
-                        _logger.LogInformation("    {TableName}: [{ProgressBar}] {Percentage}% ({ProcessedRows:N0}/{TotalRows:N0})",
-                            tableName, progressBar, percentage, processedRows, totalRows);
-                    }
-                    else
-                    {
-                        _logger.LogInformation("    {TableName}: [░░░░░░░░░░░░░░░░░░░░] 0% (starting...)", tableName);
-                    }
+                    _logger.LogInformation("    {TableName}: [{ProgressBar}] {Percentage}% ({ProcessedRows:N0}/{TotalRows:N0})",
+                        tableName, progressBar, percentage, processedRows, totalRows);
+                }
+                else
+                {
+                    _logger.LogInformation("    {TableName}: [░░░░░░░░░░░░░░░░░░░░] 0% (starting...)", tableName);
                 }
             }
         }

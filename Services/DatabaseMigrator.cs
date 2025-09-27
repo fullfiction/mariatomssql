@@ -15,8 +15,7 @@ public class DatabaseMigrator
     private readonly ILogger<DatabaseMigrator> _logger;
     private readonly string _stateFilePath;
     private MigrationState _state = new();
-    private static readonly SemaphoreSlim ConstraintSemaphore = new(1, 1);
-    private static bool _globalConstraintsDisabled;
+    private readonly List<ForeignKeyInfo> _droppedForeignKeys = new();
 
     public DatabaseMigrator(MigrationConfig config, ILogger<DatabaseMigrator> logger)
     {
@@ -30,18 +29,39 @@ public class DatabaseMigrator
     {
         try
         {
-            _logger.LogDebug("Initializing migration from MariaDB to SQL Server");
-            _logger.LogDebug("Migration config - BatchSize: {BatchSize}, MaxConcurrency: {MaxConcurrency}, Parallel: {Parallel}",
-                _config.Migration.BatchSize, _config.Migration.MaxConcurrency, _config.Migration.EnableParallelMigration);
+            _logger.LogInformation("Initializing migration from MariaDB to SQL Server");
+            _logger.LogInformation(
+                "Migration config - BatchSize: {BatchSize}, MaxConcurrency: {MaxConcurrency}, Parallel: {Parallel}",
+                _config.Migration.BatchSize, _config.Migration.MaxConcurrency,
+                _config.Migration.EnableParallelMigration);
             UpdateMigrationStatus("Running", DateTime.UtcNow);
             await SaveMigrationStateAsync();
             _logger.LogDebug("Migration state initialized and saved");
 
             var tables = await DiscoverTablesAsync(cancellationToken);
             _logger.LogDebug("Table discovery completed. Found {TableCount} tables for migration", tables.Count);
-            _logger.LogDebug("Tables to migrate: {TableNames}", string.Join(", ", tables.Select(t => $"{t.Schema}.{t.Name}")));
+            _logger.LogDebug("Tables to migrate: {TableNames}",
+                string.Join(", ", tables.Select(t => $"{t.Schema}.{t.Name}")));
 
             UpdateTotalTablesToProcess(tables.Count);
+
+            await DisableConstraintsGloballyAsync(cancellationToken);
+            _logger.LogDebug("Disabled all constraints globally before migration");
+
+            // Check if we have orphaned FK backup file from previous interrupted migration
+            await CheckForOrphanedFKBackupAsync(cancellationToken);
+
+            await DropForeignKeysGloballyAsync(cancellationToken);
+            _logger.LogDebug("Dropped all foreign key constraints globally before migration");
+
+            await DisableTriggersGloballyAsync(cancellationToken);
+            _logger.LogDebug("Disabled all triggers globally before migration");
+
+            await DisableIndexesGloballyAsync(cancellationToken);
+            _logger.LogDebug("Disabled non-clustered indexes globally before migration");
+
+            await SetContextInfoGloballyAsync(cancellationToken);
+            _logger.LogInformation("Set context info globally for migration");
 
             if (_config.Migration.EnableParallelMigration)
             {
@@ -53,6 +73,15 @@ public class DatabaseMigrator
             }
 
             await EnableConstraintsGloballyAsync(cancellationToken);
+
+            await RecreateForeignKeysGloballyAsync(cancellationToken);
+            _logger.LogDebug("Recreated all foreign key constraints globally after migration");
+
+            await EnableTriggersGloballyAsync(cancellationToken);
+            _logger.LogDebug("Re-enabled all triggers globally after migration");
+
+            await EnableIndexesGloballyAsync(cancellationToken);
+            _logger.LogDebug("Re-enabled non-clustered indexes globally after migration");
 
             CompleteMigration();
             await SaveMigrationStateAsync();
@@ -74,6 +103,24 @@ public class DatabaseMigrator
                 _logger.LogWarning(constraintEx, "Failed to re-enable constraints after migration failure");
             }
 
+            try
+            {
+                await EnableTriggersGloballyAsync(cancellationToken);
+            }
+            catch (Exception triggerEx)
+            {
+                _logger.LogWarning(triggerEx, "Failed to re-enable triggers after migration failure");
+            }
+
+            try
+            {
+                await EnableIndexesGloballyAsync(cancellationToken);
+            }
+            catch (Exception indexEx)
+            {
+                _logger.LogWarning(indexEx, "Failed to re-enable indexes after migration failure");
+            }
+
             UpdateMigrationStatus("Failed");
             await SaveMigrationStateAsync();
             return false;
@@ -91,7 +138,7 @@ public class DatabaseMigrator
         await sqlConnection.OpenAsync(cancellationToken);
 
         var mariaDbTables = await GetMariaDbTablesAsync(mariaConnection);
-        _logger.LogDebug("Found {TableCount} tables in MariaDB database", mariaDbTables.Count);
+        _logger.LogInformation("Found {TableCount} tables in MariaDB database", mariaDbTables.Count);
         _logger.LogDebug("MariaDB tables: {TableNames}", string.Join(", ", mariaDbTables));
 
         foreach (var tableName in mariaDbTables)
@@ -127,7 +174,7 @@ public class DatabaseMigrator
             });
         }
 
-        _logger.LogDebug(
+        _logger.LogInformation(
             "Table discovery completed. Found {DiscoveredCount} valid tables out of {TotalCount} MariaDB tables",
             tables.Count, mariaDbTables.Count);
         _logger.LogDebug("Valid table mappings: {Mappings}",
@@ -310,12 +357,7 @@ public class DatabaseMigrator
     private async Task MigrateTableAsync(TableInfo table, CancellationToken cancellationToken)
     {
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-        int currentIndex, totalTables;
-        lock (_state)
-        {
-            currentIndex = _state.CompletedTables.Count + _state.FailedTables.Count + _state.SkippedTables.Count + 1;
-            totalTables = _state.TotalTablesToProcess;
-        }
+        var (currentIndex, totalTables) = GetMigrationProgress();
 
         try
         {
@@ -325,21 +367,7 @@ public class DatabaseMigrator
             _logger.LogDebug("Table {TableName} has {ColumnCount} columns: {ColumnNames}",
                 table.Name, table.Columns.Count, string.Join(", ", table.Columns.Select(c => c.Name)));
 
-            lock (_state)
-            {
-                if (!_state.CurrentTables.Contains(table.Name))
-                {
-                    _state.CurrentTables.Add(table.Name);
-                }
-
-                _state.TableProgress[table.Name] = new TableProgress
-                {
-                    TableName = table.Name,
-                    TotalRows = table.RowCount,
-                    ProcessedRows = 0,
-                    LastUpdated = DateTime.UtcNow
-                };
-            }
+            StartTableMigration(table);
             await SaveMigrationStateAsync();
 
             if (table.RowCount == 0)
@@ -347,11 +375,6 @@ public class DatabaseMigrator
                 _logger.LogDebug("[{CurrentIndex}/{TotalTables}] {TableName}: Empty table, skipped",
                     currentIndex, totalTables, table.Name);
 
-                // Remove from current tables list and add to completed
-                lock (_state)
-                {
-                    _state.CurrentTables.Remove(table.Name);
-                }
                 AddToCompleted(table, stopwatch.Elapsed);
                 await SaveMigrationStateAsync();
                 return;
@@ -370,22 +393,14 @@ public class DatabaseMigrator
             {
                 transaction = (SqlTransaction)await sqlConnection.BeginTransactionAsync(cancellationToken);
 
-                await SetContextInfo(sqlConnection, transaction);
-                _logger.LogDebug("Set context info for table {TableName}", table.Name);
-
-                await DisableConstraintsGloballyAsync(sqlConnection, cancellationToken);
-                _logger.LogDebug("Disabled constraints for table {TableName}", table.Name);
-
                 var truncateStart = DateTime.UtcNow;
                 await TruncateTableAsync(sqlConnection, transaction, table, cancellationToken);
                 var truncateDuration = DateTime.UtcNow - truncateStart;
-                _logger.LogDebug("Truncated table {Schema}.{TableName} in {Duration}ms",
-                    table.Schema, table.Name, truncateDuration.TotalMilliseconds);
+                _logger.LogDebug("Truncated table {Schema}.{TableName} in {Duration}ms", table.Schema, table.Name, truncateDuration.TotalMilliseconds);
 
                 if (truncateDuration.TotalSeconds > 5)
                 {
-                    _logger.LogWarning("Slow truncation detected for {TableName}: {Duration}s - possible locking issue",
-                        table.Name, truncateDuration.TotalSeconds);
+                    _logger.LogWarning("Slow truncation detected for {TableName}: {Duration}s", table.Name, truncateDuration.TotalSeconds);
                 }
 
                 await MigrateTableDataAsync(mariaConnection, sqlConnection, transaction, table, cancellationToken);
@@ -499,11 +514,7 @@ public class DatabaseMigrator
         }
         finally
         {
-            // Ensure table is always removed from current list, regardless of completion status
-            lock (_state)
-            {
-                _state.CurrentTables.Remove(table.Name);
-            }
+            RemoveFromCurrentTables(table.Name);
         }
     }
 
@@ -533,19 +544,22 @@ public class DatabaseMigrator
             catch (Exception ex) when (IsDeadlockException(ex) && attempt < maxRetries)
             {
                 var delay = TimeSpan.FromMilliseconds(Random.Shared.Next(100, 1000) * attempt);
-                _logger.LogWarning("Deadlock detected in {Operation}, attempt {Attempt}/{MaxRetries}. Retrying in {Delay}ms...",
+                _logger.LogWarning(
+                    "Deadlock detected in {Operation}, attempt {Attempt}/{MaxRetries}. Retrying in {Delay}ms...",
                     operationName, attempt, maxRetries, delay.TotalMilliseconds);
                 await Task.Delay(delay);
             }
         }
-        
+
         await operation();
     }
 
-    private async Task SetContextInfo(SqlConnection sqlConnection, SqlTransaction transaction)
+    private async Task SetContextInfoGloballyAsync(CancellationToken cancellationToken)
     {
-        await using var contextInfoCommand = CreateCommand("SET CONTEXT_INFO 1", sqlConnection, transaction);
-        await contextInfoCommand.ExecuteNonQueryAsync();
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var contextInfoCommand = CreateCommand("SET CONTEXT_INFO 1", connection);
+        await contextInfoCommand.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task MigrateTableDataAsync(MySqlConnection mariaConnection, SqlConnection sqlConnection,
@@ -598,7 +612,6 @@ public class DatabaseMigrator
 
             while (offset < table.RowCount)
             {
-                // Check for cancellation before each batch
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var selectQuery =
@@ -616,7 +629,6 @@ public class DatabaseMigrator
                     reader.GetValues(row);
                     batch.Add(row);
 
-                    // Check for cancellation during batch building (every 1000 rows)
                     if (batch.Count % 1000 == 0)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
@@ -625,30 +637,35 @@ public class DatabaseMigrator
 
                 if (batch.Count > 0)
                 {
+                    var batchStartTime = DateTime.UtcNow;
+                    _logger.LogDebug("Starting batch insert for {TableName}: offset {Offset}, batch size {BatchSize}",
+                        table.Name, offset, batch.Count);
+
                     await ExecuteWithDeadlockRetryAsync(
                         () => ExecuteBatchAsync(sqlConnection, transaction, insertQuery, columnNames, columnsToMigrate,
                             batch, table, cancellationToken),
                         $"batch insert for table {table.Name}");
+
+                    var batchDuration = DateTime.UtcNow - batchStartTime;
                     rowsProcessed += batch.Count;
 
-                    // Update table progress in real-time
-                    lock (_state)
+                    UpdateTableProgress(table.Name, rowsProcessed);
+
+                    var currentPercentage = Math.Min(100, (int)((double)rowsProcessed / table.RowCount * 100));
+
+                    var progressInterval = table.RowCount > 1000000 ? 10 : 25;
+                    if (currentPercentage != lastProgressPercentage && currentPercentage % progressInterval == 0)
                     {
-                        if (_state.TableProgress.ContainsKey(table.Name))
-                        {
-                            _state.TableProgress[table.Name].ProcessedRows = rowsProcessed;
-                            _state.TableProgress[table.Name].LastUpdated = DateTime.UtcNow;
-                        }
+                        _logger.LogInformation(
+                            "Migration Progress - {TableName}: {Processed:N0}/{Total:N0} ({Percentage}%) | Batch took {Duration}ms",
+                            table.Name, rowsProcessed, table.RowCount, currentPercentage, batchDuration.TotalMilliseconds);
+                        lastProgressPercentage = currentPercentage;
                     }
 
-                    // Progress reporting with percentage (reduced frequency for debug logs)
-                    var currentPercentage = Math.Min(100, (int)((double)rowsProcessed / table.RowCount * 100));
-                    if (currentPercentage != lastProgressPercentage && currentPercentage % 25 == 0)
+                    if (batchDuration.TotalSeconds > 30)
                     {
-                        _logger.LogDebug(
-                            "Progress: {Processed:N0}/{Total:N0} ({Percentage}%) - {TableName}",
-                            rowsProcessed, table.RowCount, currentPercentage, table.Name);
-                        lastProgressPercentage = currentPercentage;
+                        _logger.LogWarning("Slow batch detected for {TableName}: {Duration}s for {BatchSize} rows (offset {Offset})",
+                            table.Name, batchDuration.TotalSeconds, batch.Count, offset);
                     }
                 }
 
@@ -713,6 +730,17 @@ public class DatabaseMigrator
         string[] columnNames, List<ColumnInfo> columns, List<object[]> batch, TableInfo table,
         CancellationToken cancellationToken)
     {
+        // Validate transaction state before proceeding
+        if (transaction?.Connection == null)
+        {
+            throw new InvalidOperationException("Transaction connection is null");
+        }
+
+        if (transaction.Connection.State != ConnectionState.Open)
+        {
+            throw new InvalidOperationException($"Transaction connection is not open. State: {transaction.Connection.State}");
+        }
+
         var dataTable = CreateDataTable(columnNames, columns, batch);
 
         var hasIdentity = columns.Any(c => c.IsIdentity);
@@ -786,7 +814,7 @@ public class DatabaseMigrator
             _ => typeof(string)
         };
     }
-    
+
     private async Task ExecuteParameterizedBatchAsync(SqlConnection connection, SqlTransaction transaction,
         string insertQuery,
         string[] columnNames, List<ColumnInfo> columns, List<object[]> batch, CancellationToken cancellationToken)
@@ -810,10 +838,10 @@ public class DatabaseMigrator
         var valuesClauses = new List<string>();
         var parameters = new List<SqlParameter>();
 
-        for (int rowIndex = 0; rowIndex < subBatch.Count; rowIndex++)
+        for (var rowIndex = 0; rowIndex < subBatch.Count; rowIndex++)
         {
             var paramNames = new List<string>();
-            for (int colIndex = 0; colIndex < columnNames.Length; colIndex++)
+            for (var colIndex = 0; colIndex < columnNames.Length; colIndex++)
             {
                 var paramName = $"@p{rowIndex}_{colIndex}";
                 paramNames.Add(paramName);
@@ -892,102 +920,420 @@ public class DatabaseMigrator
         };
     }
 
-    private async Task DisableConstraintsGloballyAsync(SqlConnection _, CancellationToken cancellationToken)
+    private async Task DisableConstraintsGloballyAsync(CancellationToken cancellationToken)
     {
-        await ConstraintSemaphore.WaitAsync(cancellationToken);
-        try
-        {
-            if (!_globalConstraintsDisabled)
-            {
-                _logger.LogDebug("Disabling ALL constraints globally for migration (both incoming and outgoing)");
-
-                await using var constraintConnection = new SqlConnection(_config.SqlServer.ConnectionString);
-                await constraintConnection.OpenAsync(cancellationToken);
-                const string disableAllForeignKeysQuery = @"
-                    DECLARE @sql NVARCHAR(MAX) = ''
-                    SELECT @sql = @sql + 'ALTER TABLE [' + OBJECT_SCHEMA_NAME(parent_object_id) + '].[' + OBJECT_NAME(parent_object_id) + '] NOCHECK CONSTRAINT [' + name + '];' + CHAR(13)
-                    FROM sys.foreign_keys
-                    WHERE is_disabled = 0  -- Only disable currently enabled constraints
-
-                    PRINT 'Disabling ' + CAST(@@ROWCOUNT AS VARCHAR) + ' foreign key constraints'
-                    EXEC sp_executesql @sql";
-
-                await using var fkCommand = CreateCommand(disableAllForeignKeysQuery, constraintConnection);
-                await fkCommand.ExecuteNonQueryAsync(cancellationToken);
-                const string disableAllCheckConstraintsQuery = @"
-                    DECLARE @sql NVARCHAR(MAX) = ''
-                    SELECT @sql = @sql + 'ALTER TABLE [' + OBJECT_SCHEMA_NAME(parent_object_id) + '].[' + OBJECT_NAME(parent_object_id) + '] NOCHECK CONSTRAINT [' + name + '];' + CHAR(13)
-                    FROM sys.check_constraints
-                    WHERE is_disabled = 0
-
-                    PRINT 'Disabling ' + CAST(@@ROWCOUNT AS VARCHAR) + ' check constraints'
-                    EXEC sp_executesql @sql";
-
-                await using var checkCommand = CreateCommand(disableAllCheckConstraintsQuery, constraintConnection);
-                await checkCommand.ExecuteNonQueryAsync(cancellationToken);
-                const string verifyQuery = @"
-                    SELECT
-                        (SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 0) as EnabledFKs,
-                        (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0) as EnabledChecks";
-
-                await using var verifyCommand = CreateCommand(verifyQuery, constraintConnection);
-                await using var verifyReader = await verifyCommand.ExecuteReaderAsync(cancellationToken);
-
-                if (await verifyReader.ReadAsync(cancellationToken))
-                {
-                    var enabledFKs = verifyReader.GetInt32(0);
-                    var enabledChecks = verifyReader.GetInt32(1);
-
-                    _logger.LogDebug(
-                        "Constraint disable verification: {EnabledFKs} FK constraints still enabled, {EnabledChecks} check constraints still enabled",
-                        enabledFKs, enabledChecks);
-
-                    if (enabledFKs > 0 || enabledChecks > 0)
-                    {
-                        _logger.LogWarning("Some constraints are still enabled after disable attempt!");
-                    }
-                }
-
-                _globalConstraintsDisabled = true;
-                _logger.LogDebug(
-                    "Constraint disabling completed - ALL database constraints should now be disabled");
-            }
-        }
-        finally
-        {
-            ConstraintSemaphore.Release();
-        }
-    }
-
-    private async Task EnableConstraintsGloballyAsync(CancellationToken cancellationToken = default)
-    {
-        if (!_globalConstraintsDisabled) return;
-
-        _logger.LogDebug("Re-enabling all constraints after migration completion");
+        _logger.LogInformation("Disabling ALL constraints globally for migration using sp_msforeachtable");
 
         await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
         await connection.OpenAsync(cancellationToken);
 
-        const string enableAllFkQuery = @"
-            DECLARE @sql NVARCHAR(MAX) = '';
-            SELECT @sql = @sql + 'ALTER TABLE [' + OBJECT_SCHEMA_NAME(parent_object_id) + '].[' + OBJECT_NAME(parent_object_id) + '] CHECK CONSTRAINT [' + name + '];' + CHAR(13)
-            FROM sys.foreign_keys;
-            EXEC sp_executesql @sql;";
+        const string disableAllConstraintsQuery = @"EXEC sp_msforeachtable ""ALTER TABLE ? NOCHECK CONSTRAINT ALL""";
 
-        await using var fkCommand = CreateCommand(enableAllFkQuery, connection);
-        await fkCommand.ExecuteNonQueryAsync(cancellationToken);
+        await using var command = CreateCommand(disableAllConstraintsQuery, connection);
+        await command.ExecuteNonQueryAsync(cancellationToken);
 
-        const string enableAllCheckQuery = @"
-            DECLARE @sql NVARCHAR(MAX) = '';
-            SELECT @sql = @sql + 'ALTER TABLE [' + OBJECT_SCHEMA_NAME(parent_object_id) + '].[' + OBJECT_NAME(parent_object_id) + '] CHECK CONSTRAINT [' + name + '];' + CHAR(13)
-            FROM sys.check_constraints;
-            EXEC sp_executesql @sql;";
+        const string verifyQuery = @"
+            SELECT
+                (SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 0) as EnabledFKs,
+                (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0) as EnabledChecks";
 
-        await using var checkCommand = CreateCommand(enableAllCheckQuery, connection);
-        await checkCommand.ExecuteNonQueryAsync(cancellationToken);
+        await using var verifyCommand = CreateCommand(verifyQuery, connection);
+        await using var verifyReader = await verifyCommand.ExecuteReaderAsync(cancellationToken);
 
-        _globalConstraintsDisabled = false;
-        _logger.LogDebug("All foreign key and check constraints re-enabled successfully");
+        if (await verifyReader.ReadAsync(cancellationToken))
+        {
+            var enabledFKs = verifyReader.GetInt32(0);
+            var enabledChecks = verifyReader.GetInt32(1);
+
+            _logger.LogDebug(
+                "Constraint disable verification: {EnabledFKs} FK constraints still enabled, {EnabledChecks} check constraints still enabled",
+                enabledFKs, enabledChecks);
+
+            if (enabledFKs > 0 || enabledChecks > 0)
+            {
+                _logger.LogWarning("Some constraints are still enabled after disable attempt!");
+            }
+        }
+
+        _logger.LogInformation("Constraint disabling completed - ALL table constraints should now be disabled");
+    }
+
+    private async Task EnableConstraintsGloballyAsync(CancellationToken cancellationToken = default)
+    {
+        _logger.LogInformation("Re-enabling all constraints after migration completion using sp_msforeachtable");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string enableAllConstraintsQuery = @"EXEC sp_msforeachtable ""ALTER TABLE ? WITH CHECK CHECK CONSTRAINT ALL""";
+
+        await using var command = CreateCommand(enableAllConstraintsQuery, connection);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+
+        _logger.LogInformation("All table constraints re-enabled successfully");
+    }
+
+    private async Task DropForeignKeysGloballyAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Collecting and dropping ALL foreign key constraints globally for migration");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string getAllForeignKeysQuery = @"
+            SELECT
+                fk.name AS ConstraintName,
+                OBJECT_SCHEMA_NAME(fk.parent_object_id) AS ReferencingSchema,
+                OBJECT_NAME(fk.parent_object_id) AS ReferencingTable,
+                OBJECT_SCHEMA_NAME(fk.referenced_object_id) AS ReferencedSchema,
+                OBJECT_NAME(fk.referenced_object_id) AS ReferencedTable,
+                STUFF((
+                    SELECT ', ' + c.name
+                    FROM sys.foreign_key_columns fkc
+                    INNER JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id
+                    WHERE fkc.constraint_object_id = fk.object_id
+                    ORDER BY fkc.constraint_column_id
+                    FOR XML PATH('')
+                ), 1, 2, '') AS ReferencingColumns,
+                STUFF((
+                    SELECT ', ' + c.name
+                    FROM sys.foreign_key_columns fkc
+                    INNER JOIN sys.columns c ON fkc.referenced_object_id = c.object_id AND fkc.referenced_column_id = c.column_id
+                    WHERE fkc.constraint_object_id = fk.object_id
+                    ORDER BY fkc.constraint_column_id
+                    FOR XML PATH('')
+                ), 1, 2, '') AS ReferencedColumns,
+                fk.delete_referential_action_desc AS DeleteAction,
+                fk.update_referential_action_desc AS UpdateAction
+            FROM sys.foreign_keys fk
+            ORDER BY ReferencingSchema, ReferencingTable, ConstraintName";
+
+        await using var getFksCommand = CreateCommand(getAllForeignKeysQuery, connection);
+        using var reader = await getFksCommand.ExecuteReaderAsync(cancellationToken);
+
+        var foreignKeys = new List<ForeignKeyInfo>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var fk = new ForeignKeyInfo
+            {
+                ConstraintName = reader.GetString("ConstraintName"),
+                ReferencingSchema = reader.GetString("ReferencingSchema"),
+                ReferencingTable = reader.GetString("ReferencingTable"),
+                ReferencedSchema = reader.GetString("ReferencedSchema"),
+                ReferencedTable = reader.GetString("ReferencedTable"),
+                ReferencingColumns = reader.GetString("ReferencingColumns"),
+                ReferencedColumns = reader.GetString("ReferencedColumns"),
+                DeleteAction = reader.GetString("DeleteAction"),
+                UpdateAction = reader.GetString("UpdateAction")
+            };
+
+            // Generate the CREATE statement for later recreation
+            fk.CreateStatement = $@"ALTER TABLE [{fk.ReferencingSchema}].[{fk.ReferencingTable}]
+                ADD CONSTRAINT [{fk.ConstraintName}]
+                FOREIGN KEY ({fk.ReferencingColumns})
+                REFERENCES [{fk.ReferencedSchema}].[{fk.ReferencedTable}] ({fk.ReferencedColumns})
+                ON DELETE {fk.DeleteAction.Replace("_", " ")}
+                ON UPDATE {fk.UpdateAction.Replace("_", " ")}";
+
+            foreignKeys.Add(fk);
+        }
+
+        await reader.CloseAsync();
+
+        _logger.LogInformation("Found {ForeignKeyCount} foreign key constraints to drop", foreignKeys.Count);
+
+        // Persist FK definitions to file for safety before dropping
+        await SaveForeignKeysToFileAsync(foreignKeys);
+
+        _droppedForeignKeys.Clear();
+        _droppedForeignKeys.AddRange(foreignKeys);
+
+        var dropCount = 0;
+        foreach (var fk in foreignKeys)
+        {
+            try
+            {
+                var dropCommand = CreateCommand($"ALTER TABLE [{fk.ReferencingSchema}].[{fk.ReferencingTable}] DROP CONSTRAINT [{fk.ConstraintName}]", connection);
+                await dropCommand.ExecuteNonQueryAsync(cancellationToken);
+                dropCount++;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to drop foreign key constraint {ConstraintName} on table {ReferencingTable}",
+                    fk.ConstraintName, fk.ReferencingTable);
+            }
+        }
+
+        _logger.LogInformation("Successfully dropped {DroppedCount} out of {TotalCount} foreign key constraints", dropCount, foreignKeys.Count);
+    }
+
+    private async Task RecreateForeignKeysGloballyAsync(CancellationToken cancellationToken)
+    {
+        // Try to load FKs from backup file if memory list is empty (recovery scenario)
+        if (_droppedForeignKeys.Count == 0)
+        {
+            _logger.LogDebug("No FKs in memory, attempting to load from backup file for recovery");
+            var backupFKs = await LoadForeignKeysFromFileAsync();
+            _droppedForeignKeys.AddRange(backupFKs);
+        }
+
+        _logger.LogInformation("Recreating {ForeignKeyCount} foreign key constraints globally after migration", _droppedForeignKeys.Count);
+
+        if (_droppedForeignKeys.Count == 0)
+        {
+            _logger.LogDebug("No foreign key constraints to recreate");
+            return;
+        }
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        var recreatedCount = 0;
+        var failedCount = 0;
+
+        foreach (var fk in _droppedForeignKeys)
+        {
+            try
+            {
+                var recreateCommand = CreateCommand(fk.CreateStatement, connection);
+                await recreateCommand.ExecuteNonQueryAsync(cancellationToken);
+                recreatedCount++;
+            }
+            catch (Exception ex)
+            {
+                failedCount++;
+                _logger.LogWarning(ex, "Failed to recreate foreign key constraint {ConstraintName} on table {ReferencingTable}: {ErrorMessage}",
+                    fk.ConstraintName, fk.ReferencingTable, ex.Message);
+            }
+        }
+
+        _logger.LogInformation("Foreign key recreation completed: {RecreatedCount} successful, {FailedCount} failed out of {TotalCount} total",
+            recreatedCount, failedCount, _droppedForeignKeys.Count);
+
+        if (failedCount > 0)
+        {
+            _logger.LogWarning("{FailedCount} foreign key constraints could not be recreated. This may indicate data integrity issues.", failedCount);
+        }
+
+        _droppedForeignKeys.Clear();
+
+        // Clean up the FK backup file after successful recreation
+        await CleanupForeignKeyBackupAsync();
+    }
+
+    private async Task SaveForeignKeysToFileAsync(List<ForeignKeyInfo> foreignKeys)
+    {
+        try
+        {
+            var fkBackupFile = GetFKBackupFileName();
+            var json = JsonSerializer.Serialize(foreignKeys, new JsonSerializerOptions { WriteIndented = true });
+            await File.WriteAllTextAsync(fkBackupFile, json);
+            _logger.LogInformation("Foreign key definitions backed up to: {BackupFile}", fkBackupFile);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to backup foreign key definitions to file");
+            throw;
+        }
+    }
+
+    private async Task<List<ForeignKeyInfo>> LoadForeignKeysFromFileAsync()
+    {
+        var fkBackupFile = GetFKBackupFileName();
+
+        if (!File.Exists(fkBackupFile))
+            return new List<ForeignKeyInfo>();
+
+        try
+        {
+            var json = await File.ReadAllTextAsync(fkBackupFile);
+            var foreignKeys = JsonSerializer.Deserialize<List<ForeignKeyInfo>>(json) ?? new List<ForeignKeyInfo>();
+            _logger.LogInformation("Loaded {ForeignKeyCount} foreign key definitions from backup file", foreignKeys.Count);
+            return foreignKeys;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to load foreign key definitions from backup file: {BackupFile}", fkBackupFile);
+            return new List<ForeignKeyInfo>();
+        }
+    }
+
+    private async Task CleanupForeignKeyBackupAsync()
+    {
+        try
+        {
+            var fkBackupFile = GetFKBackupFileName();
+            if (File.Exists(fkBackupFile))
+            {
+                File.Delete(fkBackupFile);
+                _logger.LogDebug("Cleaned up foreign key backup file: {BackupFile}", fkBackupFile);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to cleanup foreign key backup file");
+        }
+    }
+
+    private string GetFKBackupFileName()
+    {
+        var directory = Path.GetDirectoryName(_stateFilePath) ?? ".";
+        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(_stateFilePath);
+        return Path.Combine(directory, $"{fileNameWithoutExt}_foreign_keys.json");
+    }
+
+    private async Task CheckForOrphanedFKBackupAsync(CancellationToken cancellationToken)
+    {
+        var fkBackupFile = GetFKBackupFileName();
+
+        if (!File.Exists(fkBackupFile))
+            return;
+
+        _logger.LogWarning("Found orphaned foreign key backup file from previous migration: {BackupFile}", fkBackupFile);
+
+        // Load the orphaned FKs to see what we're dealing with
+        var orphanedFKs = await LoadForeignKeysFromFileAsync();
+
+        if (orphanedFKs.Count > 0)
+        {
+            _logger.LogWarning("Found {OrphanedFKCount} foreign key definitions that may need recreation", orphanedFKs.Count);
+            _logger.LogWarning("Use --fk-recreate to generate a script for manual recreation if needed");
+            _logger.LogWarning("The backup file will be overwritten by this migration");
+        }
+    }
+
+    private async Task DisableTriggersGloballyAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogDebug("Disabling ALL triggers globally for migration");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string disableAllTriggersQuery = @"
+            DECLARE @sql NVARCHAR(MAX) = ''
+            SELECT @sql = @sql + 'DISABLE TRIGGER [' + t.name + '] ON [' + OBJECT_SCHEMA_NAME(t.parent_id) + '].[' + OBJECT_NAME(t.parent_id) + '];' + CHAR(13)
+            FROM sys.triggers t
+            WHERE t.is_disabled = 0
+            AND t.parent_class = 1  -- Only table triggers, not database triggers
+
+            PRINT 'Disabling ' + CAST(@@ROWCOUNT AS VARCHAR) + ' table triggers'
+            EXEC sp_executesql @sql";
+
+        await using var triggerCommand = CreateCommand(disableAllTriggersQuery, connection);
+        await triggerCommand.ExecuteNonQueryAsync(cancellationToken);
+
+        const string verifyQuery = @"
+            SELECT COUNT(*) as EnabledTriggers
+            FROM sys.triggers
+            WHERE is_disabled = 0
+            AND parent_class = 1";
+
+        await using var verifyCommand = CreateCommand(verifyQuery, connection);
+        var enabledTriggers = (int)await verifyCommand.ExecuteScalarAsync(cancellationToken);
+
+        _logger.LogDebug("Trigger disable verification: {EnabledTriggers} triggers still enabled", enabledTriggers);
+
+        if (enabledTriggers > 0)
+        {
+            _logger.LogWarning("Some triggers are still enabled after disable attempt!");
+        }
+
+        _logger.LogDebug("Trigger disabling completed - ALL table triggers should now be disabled");
+    }
+
+    private async Task EnableTriggersGloballyAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogDebug("Re-enabling all triggers after migration completion");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string enableAllTriggersQuery = @"
+            DECLARE @sql NVARCHAR(MAX) = ''
+            SELECT @sql = @sql + 'ENABLE TRIGGER [' + t.name + '] ON [' + OBJECT_SCHEMA_NAME(t.parent_id) + '].[' + OBJECT_NAME(t.parent_id) + '];' + CHAR(13)
+            FROM sys.triggers t
+            WHERE t.parent_class = 1  -- Only table triggers, not database triggers
+
+            PRINT 'Enabling ' + CAST(@@ROWCOUNT AS VARCHAR) + ' table triggers'
+            EXEC sp_executesql @sql";
+
+        await using var triggerCommand = CreateCommand(enableAllTriggersQuery, connection);
+        await triggerCommand.ExecuteNonQueryAsync(cancellationToken);
+
+        _logger.LogDebug("All table triggers re-enabled successfully");
+    }
+
+    private async Task DisableIndexesGloballyAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation("Disabling non-clustered indexes globally for migration");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string disableIndexesQuery = @"
+            DECLARE @sql NVARCHAR(MAX) = ''
+            SELECT @sql = @sql + 'ALTER INDEX [' + i.name + '] ON [' + OBJECT_SCHEMA_NAME(i.object_id) + '].[' + OBJECT_NAME(i.object_id) + '] DISABLE;' + CHAR(13)
+            FROM sys.indexes i
+            INNER JOIN sys.objects o ON i.object_id = o.object_id
+            WHERE i.type > 0  -- Only user-defined indexes
+            AND i.type != 1   -- Exclude clustered indexes (type 1)
+            AND i.is_disabled = 0  -- Only enabled indexes
+            AND o.type = 'U'  -- Only user tables
+            AND i.is_primary_key = 0  -- Exclude primary key indexes
+
+            PRINT 'Disabling ' + CAST(@@ROWCOUNT AS VARCHAR) + ' non-clustered indexes'
+            EXEC sp_executesql @sql";
+
+        await using var indexCommand = CreateCommand(disableIndexesQuery, connection);
+        await indexCommand.ExecuteNonQueryAsync(cancellationToken);
+
+        const string verifyQuery = @"
+            SELECT COUNT(*) as EnabledIndexes
+            FROM sys.indexes i
+            INNER JOIN sys.objects o ON i.object_id = o.object_id
+            WHERE i.type > 1
+            AND i.is_disabled = 0
+            AND o.type = 'U'
+            AND i.is_primary_key = 0";
+
+        await using var verifyCommand = CreateCommand(verifyQuery, connection);
+        var enabledIndexes = (int)await verifyCommand.ExecuteScalarAsync(cancellationToken);
+
+        _logger.LogDebug("Index disable verification: {EnabledIndexes} non-clustered indexes still enabled", enabledIndexes);
+
+        if (enabledIndexes > 0)
+        {
+            _logger.LogWarning("Some non-clustered indexes are still enabled after disable attempt!");
+        }
+
+        _logger.LogInformation("Index disabling completed - non-clustered indexes should now be disabled");
+    }
+
+    private async Task EnableIndexesGloballyAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogDebug("Re-enabling non-clustered indexes after migration completion");
+
+        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+
+        const string enableIndexesQuery = @"
+            DECLARE @sql NVARCHAR(MAX) = ''
+            SELECT @sql = @sql + 'ALTER INDEX [' + i.name + '] ON [' + OBJECT_SCHEMA_NAME(i.object_id) + '].[' + OBJECT_NAME(i.object_id) + '] REBUILD;' + CHAR(13)
+            FROM sys.indexes i
+            INNER JOIN sys.objects o ON i.object_id = o.object_id
+            WHERE i.type > 0  -- Only user-defined indexes
+            AND i.type != 1   -- Exclude clustered indexes (type 1)
+            AND i.is_disabled = 1  -- Only disabled indexes
+            AND o.type = 'U'  -- Only user tables
+            AND i.is_primary_key = 0  -- Exclude primary key indexes
+
+            PRINT 'Rebuilding ' + CAST(@@ROWCOUNT AS VARCHAR) + ' non-clustered indexes'
+            EXEC sp_executesql @sql";
+
+        await using var indexCommand = CreateCommand(enableIndexesQuery, connection);
+        await indexCommand.ExecuteNonQueryAsync(cancellationToken);
+
+        _logger.LogDebug("All non-clustered indexes rebuilt successfully");
     }
 
     private async Task TruncateTableAsync(SqlConnection connection, SqlTransaction transaction, TableInfo table,
@@ -996,9 +1342,31 @@ public class DatabaseMigrator
         var actualTableName = table.Name.StartsWith("cap.") ? table.Name[4..] : table.Name;
         var fullTableName = $"[{table.Schema}].[{actualTableName}]";
 
-        await DeleteReferencingRecordsAsync(connection, transaction, table, cancellationToken);
-        await using var command = CreateCommand($"DELETE FROM {fullTableName}", connection, transaction);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        try
+        {
+            await using var truncateCommand = CreateCommand($"TRUNCATE TABLE {fullTableName}", connection, transaction);
+            await truncateCommand.ExecuteNonQueryAsync(cancellationToken);
+            _logger.LogDebug("Successfully truncated table {TableName} using TRUNCATE TABLE", fullTableName);
+        }
+        catch (SqlException ex)
+        {
+            _logger.LogWarning("TRUNCATE failed for {TableName} with error {ErrorNumber}: {ErrorMessage}, falling back to DELETE",
+                fullTableName, ex.Number, ex.Message);
+
+            // Fallback to DELETE for any other truncate failures (e.g., table has IDENTITY columns with specific constraints)
+            await DeleteReferencingRecordsAsync(connection, transaction, table, cancellationToken);
+            await using var deleteCommand = CreateCommand($"DELETE FROM {fullTableName}", connection, transaction);
+            await deleteCommand.ExecuteNonQueryAsync(cancellationToken);
+
+            // Reset identity column if exists
+            var identityColumns = table.Columns.Where(c => c.IsIdentity).ToList();
+            if (identityColumns.Count > 0)
+            {
+                await using var reseedCommand = CreateCommand($"DBCC CHECKIDENT('{fullTableName}', RESEED, 0)", connection, transaction);
+                await reseedCommand.ExecuteNonQueryAsync(cancellationToken);
+                _logger.LogDebug("Reset identity seed for table {TableName}", fullTableName);
+            }
+        }
     }
 
     private async Task DeleteReferencingRecordsAsync(SqlConnection connection, SqlTransaction transaction,
@@ -1036,8 +1404,7 @@ public class DatabaseMigrator
         }
     }
 
-    
-    
+
     private bool ShouldSkipTable(string tableName)
     {
         var whitelisted = _config.Migration.WhitelistedTables;
@@ -1087,7 +1454,7 @@ public class DatabaseMigrator
             _state.CurrentTables.Remove(table.Name);
         }
     }
-    
+
     private void LoadMigrationState()
     {
         if (!_config.Migration.ResumeMode)
@@ -1107,7 +1474,8 @@ public class DatabaseMigrator
         {
             var json = File.ReadAllText(_stateFilePath);
             _state = JsonSerializer.Deserialize<MigrationState>(json) ?? new MigrationState();
-            _logger.LogDebug("Loaded existing migration state with {CompletedCount} completed, {FailedCount} failed, {SkippedCount} skipped tables",
+            _logger.LogDebug(
+                "Loaded existing migration state with {CompletedCount} completed, {FailedCount} failed, {SkippedCount} skipped tables",
                 _state.CompletedTables.Count, _state.FailedTables.Count, _state.SkippedTables.Count);
         }
         catch (Exception ex)
@@ -1124,17 +1492,16 @@ public class DatabaseMigrator
             MigrationState stateSnapshot;
             lock (_state)
             {
-                // Create a deep copy to avoid race conditions during serialization
                 stateSnapshot = new MigrationState
                 {
                     MigrationId = _state.MigrationId,
                     StartedAt = _state.StartedAt,
                     CompletedAt = _state.CompletedAt,
                     Status = _state.Status,
-                    CompletedTables = new List<TableStatus>(_state.CompletedTables),
-                    FailedTables = new List<TableStatus>(_state.FailedTables),
-                    SkippedTables = new List<TableStatus>(_state.SkippedTables),
-                    CurrentTables = new List<string>(_state.CurrentTables),
+                    CompletedTables = [.._state.CompletedTables],
+                    FailedTables = [.._state.FailedTables],
+                    SkippedTables = [.._state.SkippedTables],
+                    CurrentTables = [.._state.CurrentTables],
                     TableProgress = new Dictionary<string, TableProgress>(_state.TableProgress),
                     TotalRowsMigrated = _state.TotalRowsMigrated,
                     ElapsedTime = _state.ElapsedTime,
@@ -1184,7 +1551,7 @@ public class DatabaseMigrator
                 failed.ErrorMessage);
         }
     }
-    
+
     private void AddToFailed(TableInfo table, string error, TimeSpan duration)
     {
         lock (_state)
@@ -1197,7 +1564,7 @@ public class DatabaseMigrator
                 RowCount = table.RowCount,
                 Duration = duration
             });
-            
+
             _state.CurrentTables.Remove(table.Name);
         }
     }
@@ -1214,7 +1581,7 @@ public class DatabaseMigrator
             });
         }
     }
-    
+
     private void UpdateMigrationStatus(string status, DateTime? startedAt = null)
     {
         lock (_state)
@@ -1252,4 +1619,69 @@ public class DatabaseMigrator
             _state.TotalRowsMigrated += rowCount;
         }
     }
+
+    private void StartTableMigration(TableInfo table)
+    {
+        lock (_state)
+        {
+            if (!_state.CurrentTables.Contains(table.Name))
+            {
+                _state.CurrentTables.Add(table.Name);
+            }
+
+            _state.TableProgress[table.Name] = new TableProgress
+            {
+                TableName = table.Name,
+                TotalRows = table.RowCount,
+                ProcessedRows = 0,
+                LastUpdated = DateTime.UtcNow
+            };
+        }
+    }
+
+    private (int currentIndex, int totalTables) GetMigrationProgress()
+    {
+        lock (_state)
+        {
+            var currentIndex = _state.CompletedTables.Count + _state.FailedTables.Count + _state.SkippedTables.Count +
+                               1;
+            var totalTables = _state.TotalTablesToProcess;
+            return (currentIndex, totalTables);
+        }
+    }
+
+    private void RemoveFromCurrentTables(string tableName)
+    {
+        lock (_state)
+        {
+            _state.CurrentTables.Remove(tableName);
+        }
+    }
+
+    private void UpdateTableProgress(string tableName, int rowsProcessed)
+    {
+        lock (_state)
+        {
+            if (_state.TableProgress.ContainsKey(tableName))
+            {
+                _state.TableProgress[tableName].ProcessedRows = rowsProcessed;
+                _state.TableProgress[tableName].LastUpdated = DateTime.UtcNow;
+            }
+        }
+    }
+
+}
+
+public class ForeignKeyInfo
+{
+    public string ConstraintName { get; set; } = string.Empty;
+    public string ReferencingSchema { get; set; } = string.Empty;
+    public string ReferencingTable { get; set; } = string.Empty;
+    public string ReferencedSchema { get; set; } = string.Empty;
+    public string ReferencedTable { get; set; } = string.Empty;
+    public string ReferencingColumns { get; set; } = string.Empty;
+    public string ReferencedColumns { get; set; } = string.Empty;
+    public string DeleteAction { get; set; } = string.Empty;
+    public string UpdateAction { get; set; } = string.Empty;
+    public string CreateStatement { get; set; } = string.Empty;
 }

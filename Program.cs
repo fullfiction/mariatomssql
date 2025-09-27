@@ -48,6 +48,12 @@ class Program
                 logger.LogInformation("Resume mode enabled");
             }
 
+            if (options.GenerateFKScript)
+            {
+                GenerateFkRecreateScript(config.Migration.StateFile);
+                return 0;
+            }
+
             logger.LogInformation("Starting MariaDB to SQL Server migration");
 
             var cancellationTokenSource = new CancellationTokenSource();
@@ -58,7 +64,6 @@ class Program
                 logger.LogWarning("Migration cancelled by user");
             };
 
-            // Start status logger for periodic console updates
             var statusLogger = scope.ServiceProvider.GetRequiredService<StatusLogger>();
 
             var success = await migrator.MigrateAsync(cancellationTokenSource.Token);
@@ -81,10 +86,8 @@ class Program
                 config.AddEnvironmentVariables();
                 config.AddCommandLine(args);
             })
-            .UseSerilog((context, services, configuration) =>
+            .UseSerilog((_, _, configuration) =>
             {
-                var migrationConfig = context.Configuration.Get<MigrationConfig>() ?? new MigrationConfig();
-
                 configuration
                     .MinimumLevel.Debug()
                     .WriteTo.File("logs/migration-.txt",
@@ -96,11 +99,8 @@ class Program
             })
             .ConfigureServices((context, services) =>
             {
-                // Bind configuration
                 var migrationConfig = context.Configuration.Get<MigrationConfig>() ?? new MigrationConfig();
                 services.AddSingleton(migrationConfig);
-
-                // Register services
                 services.AddScoped<DatabaseMigrator>();
                 services.AddSingleton<StatusLogger>();
             });
@@ -128,6 +128,9 @@ class Program
                 case "-r":
                     options.Resume = true;
                     break;
+                case "--fk-recreate":
+                    options.GenerateFKScript = true;
+                    break;
             }
         }
 
@@ -141,10 +144,11 @@ class Program
         Console.WriteLine("Usage: DbMigrator [options]");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --help, -h     Show this help message");
-        Console.WriteLine("  --status, -s   Show migration status");
-        Console.WriteLine("  --reset        Reset migration state (start fresh)");
-        Console.WriteLine("  --resume, -r   Resume from previous migration");
+        Console.WriteLine("  --help, -h       Show this help message");
+        Console.WriteLine("  --status, -s     Show migration status");
+        Console.WriteLine("  --reset          Reset migration state (start fresh)");
+        Console.WriteLine("  --resume, -r     Resume from previous migration");
+        Console.WriteLine("  --fk-recreate    Generate SQL script to recreate foreign keys from backup file");
         Console.WriteLine();
         Console.WriteLine("Configuration:");
         Console.WriteLine("  Edit appsettings.json to configure database connections and migration settings");
@@ -205,6 +209,70 @@ class Program
             File.Delete(stateFile);
         }
     }
+
+    private static void GenerateFkRecreateScript(string stateFile)
+    {
+        var fkBackupFile = GetFkBackupFileName(stateFile);
+
+        if (!File.Exists(fkBackupFile))
+        {
+            Console.WriteLine($"No foreign key backup file found at: {fkBackupFile}");
+            Console.WriteLine("Run a migration first to generate the FK backup file.");
+            return;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(fkBackupFile);
+            var foreignKeys = System.Text.Json.JsonSerializer.Deserialize<List<ForeignKeyInfo>>(json);
+
+            if (foreignKeys == null || foreignKeys.Count == 0)
+            {
+                Console.WriteLine("No foreign key definitions found in backup file.");
+                return;
+            }
+
+            var scriptFile = Path.ChangeExtension(fkBackupFile, ".sql");
+            using var writer = new StreamWriter(scriptFile);
+
+            writer.WriteLine("-- Foreign Key Recreation Script");
+            writer.WriteLine($"-- Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            writer.WriteLine($"-- Source: {fkBackupFile}");
+            writer.WriteLine($"-- Total FK Constraints: {foreignKeys.Count}");
+            writer.WriteLine();
+            writer.WriteLine("BEGIN TRANSACTION;");
+            writer.WriteLine();
+
+            foreach (var fk in foreignKeys)
+            {
+                writer.WriteLine($"-- Recreating FK: {fk.ConstraintName} on {fk.ReferencingSchema}.{fk.ReferencingTable}");
+                writer.WriteLine(fk.CreateStatement);
+                writer.WriteLine("GO");
+                writer.WriteLine();
+            }
+
+            writer.WriteLine("COMMIT TRANSACTION;");
+            writer.WriteLine();
+            writer.WriteLine($"-- Script completed. {foreignKeys.Count} foreign key constraints defined.");
+
+            Console.WriteLine($"Foreign key recreation script generated: {scriptFile}");
+            Console.WriteLine($"Found {foreignKeys.Count} foreign key constraints to recreate.");
+            Console.WriteLine();
+            Console.WriteLine("To apply these foreign keys manually:");
+            Console.WriteLine($"  sqlcmd -S <server> -d <database> -i \"{scriptFile}\"");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error generating FK script: {ex.Message}");
+        }
+    }
+
+    private static string GetFkBackupFileName(string stateFile)
+    {
+        var directory = Path.GetDirectoryName(stateFile) ?? ".";
+        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
+        return Path.Combine(directory, $"{fileNameWithoutExt}_foreign_keys.json");
+    }
 }
 
 class CommandLineOptions
@@ -213,4 +281,19 @@ class CommandLineOptions
     public bool ShowStatus { get; set; }
     public bool Reset { get; set; }
     public bool Resume { get; set; }
+    public bool GenerateFKScript { get; set; }
+}
+
+public class ForeignKeyInfo
+{
+    public string ConstraintName { get; set; } = string.Empty;
+    public string ReferencingSchema { get; set; } = string.Empty;
+    public string ReferencingTable { get; set; } = string.Empty;
+    public string ReferencedSchema { get; set; } = string.Empty;
+    public string ReferencedTable { get; set; } = string.Empty;
+    public string ReferencingColumns { get; set; } = string.Empty;
+    public string ReferencedColumns { get; set; } = string.Empty;
+    public string DeleteAction { get; set; } = string.Empty;
+    public string UpdateAction { get; set; } = string.Empty;
+    public string CreateStatement { get; set; } = string.Empty;
 }
