@@ -127,7 +127,7 @@ class Program
             Console.WriteLine("1. Start Migration     - Begin fresh database migration");
             Console.WriteLine("2. Resume Migration    - Continue from previous interrupted migration");
             Console.WriteLine("3. Show Status         - Display current migration status");
-            Console.WriteLine("4. Reset State         - Reset migration state (start fresh)");
+            Console.WriteLine("4. Reset State         - Reset migration state and delete all generated files");
             Console.WriteLine("5. Recreate Constraints - Generate SQL script for constraint recreation");
             Console.WriteLine("6. Help                - Show detailed help information");
             Console.WriteLine("7. Exit                - Exit the program");
@@ -232,7 +232,7 @@ class Program
         Console.WriteLine("Options:");
         Console.WriteLine("  --help, -h       Show this help message");
         Console.WriteLine("  --status, -s     Show migration status");
-        Console.WriteLine("  --reset          Reset migration state (start fresh)");
+        Console.WriteLine("  --reset          Reset migration state and delete all generated files (start fresh)");
         Console.WriteLine("  --resume, -r     Resume from previous migration");
         Console.WriteLine("  --recreate-constraints Generate SQL script to recreate ALL constraints (FK + Check) from backup files");
         Console.WriteLine();
@@ -290,9 +290,63 @@ class Program
 
     static void ResetMigrationState(string stateFile)
     {
+        var deletedFiles = new List<string>();
+
+        // Delete migration state file
         if (File.Exists(stateFile))
         {
             File.Delete(stateFile);
+            deletedFiles.Add(stateFile);
+        }
+
+        // Delete foreign keys backup JSON file
+        var fkBackupFile = GetFkBackupFileName(stateFile);
+        if (File.Exists(fkBackupFile))
+        {
+            File.Delete(fkBackupFile);
+            deletedFiles.Add(fkBackupFile);
+        }
+
+        // Delete check constraints backup JSON file
+        var checkBackupFile = GetCheckBackupFileName(stateFile);
+        if (File.Exists(checkBackupFile))
+        {
+            File.Delete(checkBackupFile);
+            deletedFiles.Add(checkBackupFile);
+        }
+
+        // Delete generated SQL script files
+        var directory = Path.GetDirectoryName(stateFile) ?? ".";
+        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
+
+        var sqlFiles = new[]
+        {
+            Path.ChangeExtension(fkBackupFile, ".sql"),
+            Path.ChangeExtension(checkBackupFile, ".sql"),
+            Path.Combine(directory, $"{fileNameWithoutExt}_all_constraints.sql")
+        };
+
+        foreach (var sqlFile in sqlFiles)
+        {
+            if (File.Exists(sqlFile))
+            {
+                File.Delete(sqlFile);
+                deletedFiles.Add(sqlFile);
+            }
+        }
+
+        // Report what was deleted
+        if (deletedFiles.Count > 0)
+        {
+            Console.WriteLine($"Deleted {deletedFiles.Count} generated files:");
+            foreach (var file in deletedFiles)
+            {
+                Console.WriteLine($"  - {file}");
+            }
+        }
+        else
+        {
+            Console.WriteLine("No generated files found to delete.");
         }
     }
 
@@ -545,25 +599,3 @@ class CommandLineOptions
     public bool GenerateConstraintScript { get; set; }
 }
 
-public class ForeignKeyInfo
-{
-    public string ConstraintName { get; set; } = string.Empty;
-    public string ReferencingSchema { get; set; } = string.Empty;
-    public string ReferencingTable { get; set; } = string.Empty;
-    public string ReferencedSchema { get; set; } = string.Empty;
-    public string ReferencedTable { get; set; } = string.Empty;
-    public string ReferencingColumns { get; set; } = string.Empty;
-    public string ReferencedColumns { get; set; } = string.Empty;
-    public string DeleteAction { get; set; } = string.Empty;
-    public string UpdateAction { get; set; } = string.Empty;
-    public string CreateStatement { get; set; } = string.Empty;
-}
-
-public class CheckConstraintInfo
-{
-    public string ConstraintName { get; set; } = string.Empty;
-    public string SchemaName { get; set; } = string.Empty;
-    public string TableName { get; set; } = string.Empty;
-    public string Definition { get; set; } = string.Empty;
-    public string CreateStatement { get; set; } = string.Empty;
-}

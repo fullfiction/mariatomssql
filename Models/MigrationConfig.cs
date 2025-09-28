@@ -22,61 +22,7 @@ public class MigrationSettings
     public bool ResumeMode { get; set; } = false;
     public string StateFile { get; set; } = "migration_state.json";
     public bool DisableEnableIndexes { get; set; }
+    public bool DisableEnableChecks { get; set; }
     public int CommandTimeoutSeconds { get; set; } = 300;
     public int ConnectionTimeoutSeconds { get; set; } = 30;
-}
-
-public class TableInfo
-{
-    public string Name { get; set; } = string.Empty;
-    public string Schema { get; set; } = string.Empty;
-    public List<ColumnInfo> Columns { get; set; } = new();
-    public long RowCount { get; set; }
-}
-
-public class ColumnInfo
-{
-    public string Name { get; set; } = string.Empty;
-    public string DataType { get; set; } = string.Empty;
-    public bool IsNullable { get; set; }
-    public bool IsIdentity { get; set; }
-    public bool IsComputed { get; set; }
-    public int? MaxLength { get; set; }
-    public byte? Precision { get; set; }
-    public byte? Scale { get; set; }
-}
-
-public class MigrationState
-{
-    public string MigrationId { get; set; } = Guid.NewGuid().ToString();
-    public DateTime StartedAt { get; set; } = DateTime.UtcNow;
-    public DateTime? CompletedAt { get; set; }
-    public string Status { get; set; } = "NotStarted";
-    public List<TableStatus> CompletedTables { get; set; } = new();
-    public List<TableStatus> FailedTables { get; set; } = new();
-    public List<TableStatus> SkippedTables { get; set; } = new();
-    public List<string> CurrentTables { get; set; } = new();
-    public Dictionary<string, TableProgress> TableProgress { get; set; } = new(); // Real-time table progress
-    public long TotalRowsMigrated { get; set; }
-    public TimeSpan ElapsedTime { get; set; }
-    public int TotalTablesToProcess { get; set; }
-}
-
-public class TableProgress
-{
-    public string TableName { get; set; } = string.Empty;
-    public long TotalRows { get; set; }
-    public long ProcessedRows { get; set; }
-    public int PercentageComplete => TotalRows > 0 ? (int)Math.Min(100, (ProcessedRows * 100) / TotalRows) : 0;
-    public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
-}
-
-public class TableStatus
-{
-    public string TableName { get; set; } = string.Empty;
-    public string Schema { get; set; } = string.Empty;
-    public DateTime Timestamp { get; set; } = DateTime.UtcNow;
-    public string? ErrorMessage { get; set; }
-    public long RowCount { get; set; }
-    public TimeSpan Duration { get; set; }
 }

@@ -28,7 +28,7 @@ public class StatusLogger
             var json = File.ReadAllText(_stateFilePath);
             var migrationState = JsonSerializer.Deserialize<MigrationState>(json);
 
-            if (migrationState == null || migrationState.Status != "Running")
+            if (migrationState is not { Status: "Running" })
                 return;
 
             var completed = migrationState.CompletedTables.Count;
@@ -45,10 +45,10 @@ public class StatusLogger
             _logger.LogInformation("Migration Status: {Progress}% ({Processed}/{Total}) | ✓ {Completed} ✗ {Failed} ⊘ {Skipped} | Elapsed: {Elapsed} | Rows: {TotalRows:N0}",
                 progress, processed, actualTotal, completed, failed, skipped, elapsed.ToString(@"hh\:mm\:ss"), migrationState.TotalRowsMigrated);
 
-            var currentTables = new List<string>(migrationState.CurrentTables ?? new List<string>());
-            var tableProgress = migrationState.TableProgress ?? new Dictionary<string, TableProgress>();
+            var currentTables = new List<string>(migrationState.CurrentTables);
+            var tableProgress = migrationState.TableProgress;
 
-            var staleThreshold = DateTime.UtcNow.AddSeconds(-30);
+            var staleThreshold = DateTime.UtcNow.AddSeconds(-60);
             var staleTables = tableProgress
                 .Where(kvp => kvp.Value.LastUpdated < staleThreshold)
                 .Select(kvp => kvp.Key)

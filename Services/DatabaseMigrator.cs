@@ -16,7 +16,6 @@ public class DatabaseMigrator
     private readonly string _stateFilePath;
     private MigrationState _state = new();
     private readonly List<ForeignKeyInfo> _droppedForeignKeys = new();
-    private readonly List<CheckConstraintInfo> _droppedCheckConstraints = new();
 
     public DatabaseMigrator(MigrationConfig config, ILogger<DatabaseMigrator> logger)
     {
@@ -50,13 +49,10 @@ public class DatabaseMigrator
             _logger.LogInformation("Set context info globally for migration");
             
             await CheckForOrphanedFkBackupAsync(cancellationToken);
-            await CheckForOrphanedCheckBackupAsync(cancellationToken);
 
             await DropForeignKeysGloballyAsync(cancellationToken);
             _logger.LogDebug("Dropped all foreign key constraints globally before migration");
 
-            await DropCheckConstraintsGloballyAsync(cancellationToken);
-            _logger.LogDebug("Dropped all check constraints globally before migration");
 
             await DisableTriggersGloballyAsync(cancellationToken);
             _logger.LogDebug("Disabled all triggers globally before migration");
@@ -65,6 +61,12 @@ public class DatabaseMigrator
             {
                 await DisableIndexesGloballyAsync(cancellationToken);
                 _logger.LogDebug("Disabled non-clustered indexes globally before migration");
+            }
+
+            if (_config.Migration.DisableEnableChecks)
+            {
+                await DisableCheckConstraintsGloballyAsync(cancellationToken);
+                _logger.LogDebug("Disabled checks globally before migration");
             }
 
             if (_config.Migration.EnableParallelMigration)
@@ -83,8 +85,6 @@ public class DatabaseMigrator
             await RecreateForeignKeysGloballyAsync(cancellationToken);
             _logger.LogDebug("Recreated all foreign key constraints globally after migration");
 
-            await RecreateCheckConstraintsGloballyAsync(cancellationToken);
-            _logger.LogDebug("Recreated all check constraints globally after migration");
 
             await EnableTriggersGloballyAsync(cancellationToken);
             _logger.LogDebug("Re-enabled all triggers globally after migration");
@@ -95,6 +95,12 @@ public class DatabaseMigrator
                 _logger.LogDebug("Re-enabled non-clustered indexes globally after migration");
             }
 
+            if (_config.Migration.DisableEnableChecks)
+            {
+                await EnableCheckConstraintsGloballyAsync(cancellationToken);
+                _logger.LogDebug("Re-enabled checks globally after migration");
+            }
+            
             _logger.LogInformation("Migration cleanup completed successfully");
             LogMigrationSummary();
             return true;
@@ -168,19 +174,28 @@ public class DatabaseMigrator
 
             var columns = await GetSqlServerColumnsAsync(sqlConnection, tableName, schema, cancellationToken);
             var rowCount = await GetMariaDbRowCountAsync(mariaConnection, tableName, cancellationToken);
+            var checkConstraints = await GetTableCheckConstraintsAsync(sqlConnection, tableName, schema, cancellationToken);
 
             tables.Add(new TableInfo
             {
                 Name = tableName,
                 Schema = schema,
                 Columns = columns,
-                RowCount = rowCount
+                RowCount = rowCount,
+                HasCheckConstraints = checkConstraints.Count > 0,
+                CheckConstraints = checkConstraints
             });
         }
+
+        var tablesWithCheckConstraints = tables.Where(t => t.HasCheckConstraints).ToList();
+        var totalCheckConstraints = tablesWithCheckConstraints.Sum(t => t.CheckConstraints.Count);
 
         _logger.LogInformation(
             "Table discovery completed. Found {DiscoveredCount} valid tables out of {TotalCount} MariaDB tables",
             tables.Count, mariaDbTables.Count);
+        _logger.LogInformation(
+            "Found {TablesWithConstraints} tables with {TotalConstraints} check constraints",
+            tablesWithCheckConstraints.Count, totalCheckConstraints);
         _logger.LogDebug("Valid table mappings: {Mappings}",
             string.Join(", ", tables.Select(t => $"{t.Name} -> {t.Schema}.{t.Name} ({t.RowCount:N0} rows)")));
 
@@ -294,6 +309,105 @@ public class DatabaseMigrator
         return columns;
     }
 
+    private async Task<List<CheckConstraintInfo>> GetTableCheckConstraintsAsync(SqlConnection connection, string tableName, string schema, CancellationToken cancellationToken)
+    {
+        var actualTableName = tableName.StartsWith("cap.") ? tableName[4..] : tableName;
+
+        const string query = @"
+            SELECT
+                cc.name AS ConstraintName,
+                OBJECT_SCHEMA_NAME(cc.parent_object_id) AS SchemaName,
+                OBJECT_NAME(cc.parent_object_id) AS TableName,
+                cc.definition AS ConstraintDefinition
+            FROM sys.check_constraints cc
+            WHERE OBJECT_NAME(cc.parent_object_id) = @TableName
+              AND OBJECT_SCHEMA_NAME(cc.parent_object_id) = @Schema
+            ORDER BY cc.name";
+
+        await using var command = CreateCommand(query, connection);
+        command.Parameters.AddWithValue("@TableName", actualTableName);
+        command.Parameters.AddWithValue("@Schema", schema);
+
+        var checkConstraints = new List<CheckConstraintInfo>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var check = new CheckConstraintInfo
+            {
+                ConstraintName = reader.GetString("ConstraintName"),
+                SchemaName = reader.GetString("SchemaName"),
+                TableName = reader.GetString("TableName"),
+                Definition = reader.GetString("ConstraintDefinition")
+            };
+
+            check.CreateStatement = $"ALTER TABLE [{check.SchemaName}].[{check.TableName}] WITH NOCHECK ADD CONSTRAINT [{check.ConstraintName}] CHECK {check.Definition}";
+            checkConstraints.Add(check);
+        }
+
+        return checkConstraints;
+    }
+
+    [Obsolete]
+    private async Task DisableTableCheckConstraintsAsync(SqlConnection connection, TableInfo table, CancellationToken cancellationToken, SqlTransaction? transaction = null)
+    {
+        if (!table.HasCheckConstraints || table.CheckConstraints.Count == 0)
+        {
+            return;
+        }
+
+        _logger.LogDebug("Disabling {ConstraintCount} check constraints on table {Schema}.{TableName}",
+            table.CheckConstraints.Count, table.Schema, table.Name);
+
+        foreach (var constraint in table.CheckConstraints)
+        {
+            try
+            {
+                var disableQuery = $"ALTER TABLE [{constraint.SchemaName}].[{constraint.TableName}] NOCHECK CONSTRAINT [{constraint.ConstraintName}]";
+                await using var command = CreateCommand(disableQuery, connection, transaction);
+                await command.ExecuteNonQueryAsync(cancellationToken);
+
+                _logger.LogDebug("Disabled check constraint {ConstraintName} on {Schema}.{TableName}",
+                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to disable check constraint {ConstraintName} on {Schema}.{TableName}: {Error}",
+                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName, ex.Message);
+            }
+        }
+    }
+
+    [Obsolete]
+    private async Task EnableTableCheckConstraintsAsync(SqlConnection connection, TableInfo table, CancellationToken cancellationToken, SqlTransaction? transaction = null)
+    {
+        if (!table.HasCheckConstraints || table.CheckConstraints.Count == 0)
+        {
+            return;
+        }
+
+        _logger.LogDebug("Enabling {ConstraintCount} check constraints on table {Schema}.{TableName}",
+            table.CheckConstraints.Count, table.Schema, table.Name);
+
+        foreach (var constraint in table.CheckConstraints)
+        {
+            try
+            {
+                var enableQuery = $"ALTER TABLE [{constraint.SchemaName}].[{constraint.TableName}] CHECK CONSTRAINT [{constraint.ConstraintName}]";
+                await using var command = CreateCommand(enableQuery, connection, transaction);
+                await command.ExecuteNonQueryAsync(cancellationToken);
+
+                _logger.LogDebug("Enabled check constraint {ConstraintName} on {Schema}.{TableName}",
+                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to enable check constraint {ConstraintName} on {Schema}.{TableName}: {Error}",
+                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName, ex.Message);
+            }
+        }
+    }
+
     private async Task<HashSet<string>> GetAvailableMariaDbColumnsAsync(MySqlConnection connection, string tableName,
         CancellationToken cancellationToken)
     {
@@ -340,13 +454,25 @@ public class DatabaseMigrator
                 {
                     await MigrateTableAsync(table, cancellationToken);
                 }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to migrate table {Schema}.{TableName} in parallel execution. Migration will continue with other tables.",
+                        table.Schema, table.Name);
+                }
                 finally
                 {
                     semaphore.Release();
                 }
             }, cancellationToken)).ToList();
 
-        await Task.WhenAll(tasks);
+        try
+        {
+            await Task.WhenAll(tasks);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Some tables failed during parallel migration, but migration continued");
+        }
     }
 
     private async Task MigrateTablesSequentialAsync(List<TableInfo> tables, CancellationToken cancellationToken)
@@ -354,7 +480,16 @@ public class DatabaseMigrator
         foreach (var table in tables)
         {
             if (IsTableCompleted(table.Name)) continue;
-            await MigrateTableAsync(table, cancellationToken);
+
+            try
+            {
+                await MigrateTableAsync(table, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to migrate table {Schema}.{TableName} in sequential execution. Continuing with next table.",
+                    table.Schema, table.Name);
+            }
         }
     }
 
@@ -769,7 +904,7 @@ public class DatabaseMigrator
     {
         var dataTable = new DataTable();
 
-        for (int i = 0; i < columnNames.Length; i++)
+        for (var i = 0; i < columnNames.Length; i++)
         {
             var column = columns[i];
             var dataColumn = new DataColumn(columnNames[i], GetClrType(column))
@@ -782,7 +917,7 @@ public class DatabaseMigrator
         foreach (var row in batch)
         {
             var dataRow = dataTable.NewRow();
-            for (int i = 0; i < row.Length; i++)
+            for (var i = 0; i < row.Length; i++)
             {
                 dataRow[i] = ConvertValue(row[i], columns[i]) ?? DBNull.Value;
             }
@@ -923,7 +1058,7 @@ public class DatabaseMigrator
         };
     }
 
-    // DEPRECATED: No longer used since FK and Check constraints are handled by drop/recreate
+    [Obsolete]
     private async Task DisableConstraintsGloballyAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Disabling ALL constraints globally for migration using sp_msforeachtable");
@@ -964,7 +1099,7 @@ public class DatabaseMigrator
         _logger.LogInformation("Constraint disabling completed - ALL table constraints should now be disabled");
     }
 
-    // DEPRECATED: No longer used since FK and Check constraints are handled by drop/recreate
+    [Obsolete]
     private async Task EnableConstraintsGloballyAsync(CancellationToken cancellationToken = default)
     {
         _logger.LogInformation("Re-enabling all constraints after migration completion (table-by-table with error handling)");
@@ -1070,7 +1205,7 @@ public class DatabaseMigrator
             ORDER BY ReferencingSchema, ReferencingTable, ConstraintName";
 
         await using var getFksCommand = CreateCommand(getAllForeignKeysQuery, connection);
-        using var reader = await getFksCommand.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await getFksCommand.ExecuteReaderAsync(cancellationToken);
 
         var foreignKeys = new List<ForeignKeyInfo>();
         while (await reader.ReadAsync(cancellationToken))
@@ -1102,16 +1237,14 @@ public class DatabaseMigrator
 
         _logger.LogInformation("Found {ForeignKeyCount} foreign key constraints to drop", foreignKeys.Count);
 
-        // Check for potential orphaned backup situation
         var fkBackupFile = GetFkBackupFileName();
         if (File.Exists(fkBackupFile) && foreignKeys.Count == 0)
         {
             _logger.LogError("Database has no FK constraints but backup file exists: {BackupFile}", fkBackupFile);
-            _logger.LogError("This suggests FKs were dropped in a previous migration. Use --fk-recreate to restore them first.");
+            _logger.LogError("This suggests FKs were dropped in a previous migration. Use --fk-recreate to restore them first");
             throw new InvalidOperationException("Cannot proceed: Orphaned FK backup detected. Restore FKs manually first or delete the backup file.");
         }
 
-        // Only overwrite backup if we actually found constraints to drop
         if (foreignKeys.Count > 0)
         {
             await SaveForeignKeysToFileAsync(foreignKeys);
@@ -1189,150 +1322,12 @@ public class DatabaseMigrator
         }
         else
         {
-            // Only cleanup backup if ALL constraints were successfully recreated
             await CleanupForeignKeyBackupAsync();
         }
 
         _droppedForeignKeys.Clear();
     }
 
-    private async Task DropCheckConstraintsGloballyAsync(CancellationToken cancellationToken)
-    {
-        _logger.LogInformation("Collecting and dropping ALL check constraints globally for migration");
-
-        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        // Get all check constraints
-        const string getAllCheckConstraintsQuery = @"
-            SELECT
-                cc.name AS ConstraintName,
-                OBJECT_SCHEMA_NAME(cc.parent_object_id) AS SchemaName,
-                OBJECT_NAME(cc.parent_object_id) AS TableName,
-                cc.definition AS ConstraintDefinition
-            FROM sys.check_constraints cc
-            ORDER BY SchemaName, TableName, ConstraintName";
-
-        await using var getChecksCommand = CreateCommand(getAllCheckConstraintsQuery, connection);
-        using var reader = await getChecksCommand.ExecuteReaderAsync(cancellationToken);
-
-        var checkConstraints = new List<CheckConstraintInfo>();
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var check = new CheckConstraintInfo
-            {
-                ConstraintName = reader.GetString("ConstraintName"),
-                SchemaName = reader.GetString("SchemaName"),
-                TableName = reader.GetString("TableName"),
-                Definition = reader.GetString("ConstraintDefinition")
-            };
-
-            // Generate the CREATE statement for later recreation
-            check.CreateStatement = $"ALTER TABLE [{check.SchemaName}].[{check.TableName}] ADD CONSTRAINT [{check.ConstraintName}] CHECK {check.Definition}";
-
-            checkConstraints.Add(check);
-        }
-
-        await reader.CloseAsync();
-
-        _logger.LogInformation("Found {CheckConstraintCount} check constraints to drop", checkConstraints.Count);
-
-        // Check for potential orphaned backup situation
-        var checkBackupFile = GetCheckBackupFileName();
-        if (File.Exists(checkBackupFile) && checkConstraints.Count == 0)
-        {
-            _logger.LogError("Database has no check constraints but backup file exists: {BackupFile}", checkBackupFile);
-            _logger.LogError("This suggests check constraints were dropped in a previous migration. Use --check-recreate to restore them first.");
-            throw new InvalidOperationException("Cannot proceed: Orphaned check constraint backup detected. Restore constraints manually first or delete the backup file.");
-        }
-
-        // Only overwrite backup if we actually found constraints to drop
-        if (checkConstraints.Count > 0)
-        {
-            await SaveCheckConstraintsToFileAsync(checkConstraints);
-        }
-
-        // Store them for later recreation
-        _droppedCheckConstraints.Clear();
-        _droppedCheckConstraints.AddRange(checkConstraints);
-
-        // Now drop all check constraints
-        var dropCount = 0;
-        foreach (var check in checkConstraints)
-        {
-            try
-            {
-                var dropCommand = CreateCommand($"ALTER TABLE [{check.SchemaName}].[{check.TableName}] DROP CONSTRAINT [{check.ConstraintName}]", connection);
-                await dropCommand.ExecuteNonQueryAsync(cancellationToken);
-                dropCount++;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to drop check constraint {ConstraintName} on table {TableName}",
-                    check.ConstraintName, check.TableName);
-            }
-        }
-
-        _logger.LogInformation("Successfully dropped {DroppedCount} out of {TotalCount} check constraints", dropCount, checkConstraints.Count);
-    }
-
-    private async Task RecreateCheckConstraintsGloballyAsync(CancellationToken cancellationToken)
-    {
-        // Try to load check constraints from backup file if memory list is empty (recovery scenario)
-        if (_droppedCheckConstraints.Count == 0)
-        {
-            _logger.LogDebug("No check constraints in memory, attempting to load from backup file for recovery");
-            var backupChecks = await LoadCheckConstraintsFromFileAsync();
-            _droppedCheckConstraints.AddRange(backupChecks);
-        }
-
-        _logger.LogInformation("Recreating {CheckConstraintCount} check constraints globally after migration", _droppedCheckConstraints.Count);
-
-        if (_droppedCheckConstraints.Count == 0)
-        {
-            _logger.LogDebug("No check constraints to recreate");
-            return;
-        }
-
-        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        var recreatedCount = 0;
-        var failedCount = 0;
-
-        foreach (var check in _droppedCheckConstraints)
-        {
-            try
-            {
-                var recreateCommand = CreateCommand(check.CreateStatement, connection);
-                await recreateCommand.ExecuteNonQueryAsync(cancellationToken);
-                recreatedCount++;
-            }
-            catch (Exception ex)
-            {
-                failedCount++;
-                _logger.LogWarning(ex, "Failed to recreate check constraint {ConstraintName} on table {TableName}: {ErrorMessage}",
-                    check.ConstraintName, check.TableName, ex.Message);
-            }
-        }
-
-        _logger.LogInformation("Check constraint recreation completed: {RecreatedCount} successful, {FailedCount} failed out of {TotalCount} total",
-            recreatedCount, failedCount, _droppedCheckConstraints.Count);
-
-        if (failedCount > 0)
-        {
-            _logger.LogWarning("{FailedCount} check constraints could not be recreated. This may indicate data integrity issues", failedCount);
-            _logger.LogWarning("Check constraint backup file preserved for manual recreation: {BackupFile}", GetCheckBackupFileName());
-            _logger.LogWarning("Use --recreate-constraints to generate recreation script");
-        }
-        else
-        {
-            // Only cleanup backup if ALL constraints were successfully recreated
-            await CleanupCheckConstraintBackupAsync();
-        }
-
-        _droppedCheckConstraints.Clear();
-    }
 
     private async Task SaveForeignKeysToFileAsync(List<ForeignKeyInfo> foreignKeys)
     {
@@ -1397,67 +1392,63 @@ public class DatabaseMigrator
         return Path.Combine(directory, $"{fileNameWithoutExt}_foreign_keys.json");
     }
 
-    private async Task SaveCheckConstraintsToFileAsync(List<CheckConstraintInfo> checkConstraints)
+
+    private async Task DisableCheckConstraintsGloballyAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var checkBackupFile = GetCheckBackupFileName();
-            var json = JsonSerializer.Serialize(checkConstraints, new JsonSerializerOptions { WriteIndented = true });
-            await File.WriteAllTextAsync(checkBackupFile, json);
-            _logger.LogInformation("Check constraint definitions backed up to: {BackupFile}", checkBackupFile);
+            _logger.LogInformation("Disabling all check constraints globally for testing");
+
+            const string disableQuery = @"
+                DECLARE @sql NVARCHAR(MAX) = '';
+                SELECT @sql = @sql + 'ALTER TABLE [' + SCHEMA_NAME(t.schema_id) + '].[' + t.name + '] NOCHECK CONSTRAINT [' + cc.name + '];' + CHAR(13)
+                FROM sys.check_constraints cc
+                INNER JOIN sys.tables t ON cc.parent_object_id = t.object_id
+                WHERE cc.is_disabled = 0;
+                EXEC sp_executesql @sql;";
+
+            await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqlCommand(disableQuery, connection);
+            command.CommandTimeout = 300;
+            await command.ExecuteNonQueryAsync(cancellationToken);
+
+            _logger.LogInformation("All check constraints disabled globally");
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to backup check constraint definitions to file");
+            _logger.LogError(ex, "Failed to disable check constraints globally");
             throw;
         }
     }
 
-    private async Task<List<CheckConstraintInfo>> LoadCheckConstraintsFromFileAsync()
-    {
-        var checkBackupFile = GetCheckBackupFileName();
-
-        if (!File.Exists(checkBackupFile))
-            return new List<CheckConstraintInfo>();
-
-        try
-        {
-            var json = await File.ReadAllTextAsync(checkBackupFile);
-            var checkConstraints = JsonSerializer.Deserialize<List<CheckConstraintInfo>>(json) ?? new List<CheckConstraintInfo>();
-            _logger.LogInformation("Loaded {CheckConstraintCount} check constraint definitions from backup file", checkConstraints.Count);
-            return checkConstraints;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to load check constraint definitions from backup file: {BackupFile}", checkBackupFile);
-            return new List<CheckConstraintInfo>();
-        }
-    }
-
-    private Task CleanupCheckConstraintBackupAsync()
+    private async Task EnableCheckConstraintsGloballyAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var checkBackupFile = GetCheckBackupFileName();
-            if (File.Exists(checkBackupFile))
-            {
-                File.Delete(checkBackupFile);
-                _logger.LogDebug("Cleaned up check constraint backup file: {BackupFile}", checkBackupFile);
-            }
+            _logger.LogInformation("Enabling all check constraints globally for testing");
+
+            const string enableQuery = @"
+                DECLARE @sql NVARCHAR(MAX) = '';
+                SELECT @sql = @sql + 'ALTER TABLE [' + SCHEMA_NAME(t.schema_id) + '].[' + t.name + '] CHECK CONSTRAINT [' + cc.name + '];' + CHAR(13)
+                FROM sys.check_constraints cc
+                INNER JOIN sys.tables t ON cc.parent_object_id = t.object_id
+                WHERE cc.is_disabled = 1;
+                EXEC sp_executesql @sql;";
+
+            await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqlCommand(enableQuery, connection);
+            command.CommandTimeout = 300;
+            await command.ExecuteNonQueryAsync(cancellationToken);
+
+            _logger.LogInformation("All check constraints enabled globally");
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to cleanup check constraint backup file");
+            _logger.LogError(ex, "Failed to enable check constraints globally");
+            throw;
         }
-
-        return Task.CompletedTask;
-    }
-
-    private string GetCheckBackupFileName()
-    {
-        var directory = Path.GetDirectoryName(_stateFilePath) ?? ".";
-        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(_stateFilePath);
-        return Path.Combine(directory, $"{fileNameWithoutExt}_check_constraints.json");
     }
 
     private async Task CheckForOrphanedFkBackupAsync(CancellationToken cancellationToken)
@@ -1480,25 +1471,6 @@ public class DatabaseMigrator
         }
     }
 
-    private async Task CheckForOrphanedCheckBackupAsync(CancellationToken cancellationToken)
-    {
-        var checkBackupFile = GetCheckBackupFileName();
-
-        if (!File.Exists(checkBackupFile))
-            return;
-
-        _logger.LogWarning("Found orphaned check constraint backup file from previous migration: {BackupFile}", checkBackupFile);
-
-        var orphanedChecks = await LoadCheckConstraintsFromFileAsync();
-
-        if (orphanedChecks.Count > 0)
-        {
-            _logger.LogWarning("Found {OrphanedCheckCount} check constraint definitions that may need recreation", orphanedChecks.Count);
-            _logger.LogWarning("Use --recreate-constraints to generate a script for manual recreation if needed");
-            _logger.LogWarning("IMPORTANT: If the database has no check constraints currently, this migration will fail to prevent data loss");
-            _logger.LogWarning("Either restore the check constraints first or delete the backup file if you're sure they're not needed");
-        }
-    }
 
     private async Task DisableTriggersGloballyAsync(CancellationToken cancellationToken)
     {
@@ -1965,18 +1937,4 @@ public class DatabaseMigrator
         }
     }
 
-}
-
-public class ForeignKeyInfo
-{
-    public string ConstraintName { get; set; } = string.Empty;
-    public string ReferencingSchema { get; set; } = string.Empty;
-    public string ReferencingTable { get; set; } = string.Empty;
-    public string ReferencedSchema { get; set; } = string.Empty;
-    public string ReferencedTable { get; set; } = string.Empty;
-    public string ReferencingColumns { get; set; } = string.Empty;
-    public string ReferencedColumns { get; set; } = string.Empty;
-    public string DeleteAction { get; set; } = string.Empty;
-    public string UpdateAction { get; set; } = string.Empty;
-    public string CreateStatement { get; set; } = string.Empty;
 }
