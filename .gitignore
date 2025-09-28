@@ -3,4 +3,27 @@
 bin/
 obj/
 
+# Sensitive configuration files
+appsettings.Production.json
+appsettings.Staging.json
+appsettings.*.json
+!appsettings.json
+
+# Migration state files (contain sensitive data)
+migration_state*.json
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# User secrets
+secrets.json
+
+# IDE files
+.vs/
+.vscode/
+*.user
+*.suo
+
 CLAUDE_SESSION_SUMMARY.md
