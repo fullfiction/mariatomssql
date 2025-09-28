@@ -21,7 +21,7 @@ public class MigrationSettings
     public List<string> WhitelistedTables { get; set; } = new();
     public bool ResumeMode { get; set; } = false;
     public string StateFile { get; set; } = "migration_state.json";
-    public string LogLevel { get; set; } = "Information";
+    public bool DisableEnableIndexes { get; set; }
     public int CommandTimeoutSeconds { get; set; } = 300;
     public int ConnectionTimeoutSeconds { get; set; } = 30;
 }

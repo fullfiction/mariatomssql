@@ -23,6 +23,16 @@ class Program
 
             var options = ParseArguments(args);
 
+            // If no arguments provided, show interactive menu
+            if (args.Length == 0)
+            {
+                var selectedOption = ShowInteractiveMenu();
+                if (selectedOption == null) return 0; // User chose to exit
+
+                // Apply the selected option
+                ApplySelectedOption(options, selectedOption);
+            }
+
             if (options.ShowHelp)
             {
                 ShowHelp();
@@ -48,9 +58,9 @@ class Program
                 logger.LogInformation("Resume mode enabled");
             }
 
-            if (options.GenerateFKScript)
+            if (options.GenerateConstraintScript)
             {
-                GenerateFkRecreateScript(config.Migration.StateFile);
+                GenerateConstraintRecreateScript(config.Migration.StateFile);
                 return 0;
             }
 
@@ -105,6 +115,80 @@ class Program
                 services.AddSingleton<StatusLogger>();
             });
 
+    static string? ShowInteractiveMenu()
+    {
+        while (true)
+        {
+            Console.WriteLine();
+            Console.WriteLine("=== MariaDB to SQL Server Migration Tool ===");
+            Console.WriteLine();
+            Console.WriteLine("Please select an option:");
+            Console.WriteLine();
+            Console.WriteLine("1. Start Migration     - Begin fresh database migration");
+            Console.WriteLine("2. Resume Migration    - Continue from previous interrupted migration");
+            Console.WriteLine("3. Show Status         - Display current migration status");
+            Console.WriteLine("4. Reset State         - Reset migration state (start fresh)");
+            Console.WriteLine("5. Recreate Constraints - Generate SQL script for constraint recreation");
+            Console.WriteLine("6. Help                - Show detailed help information");
+            Console.WriteLine("7. Exit                - Exit the program");
+            Console.WriteLine();
+            Console.Write("Enter your choice (1-7): ");
+
+            var input = Console.ReadLine();
+            Console.WriteLine();
+
+            switch (input)
+            {
+                case "1":
+                    return "migrate";
+                case "2":
+                    return "resume";
+                case "3":
+                    return "status";
+                case "4":
+                    return "reset";
+                case "5":
+                    return "recreate-constraints";
+                case "6":
+                    return "help";
+                case "7":
+                case "":
+                case null:
+                    return null; // Exit
+                default:
+                    Console.WriteLine("Invalid choice. Please select a number between 1-7.");
+                    Console.WriteLine();
+                    // Continue the loop to ask again
+                    break;
+            }
+        }
+    }
+
+    static void ApplySelectedOption(CommandLineOptions options, string selectedOption)
+    {
+        switch (selectedOption)
+        {
+            case "migrate":
+                // Default behavior - continue with migration
+                break;
+            case "status":
+                options.ShowStatus = true;
+                break;
+            case "reset":
+                options.Reset = true;
+                break;
+            case "resume":
+                options.Resume = true;
+                break;
+            case "recreate-constraints":
+                options.GenerateConstraintScript = true;
+                break;
+            case "help":
+                options.ShowHelp = true;
+                break;
+        }
+    }
+
     static CommandLineOptions ParseArguments(string[] args)
     {
         var options = new CommandLineOptions();
@@ -128,8 +212,8 @@ class Program
                 case "-r":
                     options.Resume = true;
                     break;
-                case "--fk-recreate":
-                    options.GenerateFKScript = true;
+                case "--recreate-constraints":
+                    options.GenerateConstraintScript = true;
                     break;
             }
         }
@@ -143,12 +227,14 @@ class Program
         Console.WriteLine();
         Console.WriteLine("Usage: DbMigrator [options]");
         Console.WriteLine();
+        Console.WriteLine("Note: Run without arguments for interactive menu");
+        Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --help, -h       Show this help message");
         Console.WriteLine("  --status, -s     Show migration status");
         Console.WriteLine("  --reset          Reset migration state (start fresh)");
         Console.WriteLine("  --resume, -r     Resume from previous migration");
-        Console.WriteLine("  --fk-recreate    Generate SQL script to recreate foreign keys from backup file");
+        Console.WriteLine("  --recreate-constraints Generate SQL script to recreate ALL constraints (FK + Check) from backup files");
         Console.WriteLine();
         Console.WriteLine("Configuration:");
         Console.WriteLine("  Edit appsettings.json to configure database connections and migration settings");
@@ -210,6 +296,7 @@ class Program
         }
     }
 
+    // DEPRECATED: Use GenerateConstraintRecreateScript instead
     private static void GenerateFkRecreateScript(string stateFile)
     {
         var fkBackupFile = GetFkBackupFileName(stateFile);
@@ -273,6 +360,180 @@ class Program
         var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
         return Path.Combine(directory, $"{fileNameWithoutExt}_foreign_keys.json");
     }
+
+    // DEPRECATED: Use GenerateConstraintRecreateScript instead
+    private static void GenerateCheckRecreateScript(string stateFile)
+    {
+        var checkBackupFile = GetCheckBackupFileName(stateFile);
+
+        if (!File.Exists(checkBackupFile))
+        {
+            Console.WriteLine($"No check constraint backup file found at: {checkBackupFile}");
+            Console.WriteLine("Run a migration first to generate the check constraint backup file.");
+            return;
+        }
+
+        try
+        {
+            var json = File.ReadAllText(checkBackupFile);
+            var checkConstraints = System.Text.Json.JsonSerializer.Deserialize<List<CheckConstraintInfo>>(json);
+
+            if (checkConstraints == null || checkConstraints.Count == 0)
+            {
+                Console.WriteLine("No check constraint definitions found in backup file.");
+                return;
+            }
+
+            var scriptFile = Path.ChangeExtension(checkBackupFile, ".sql");
+            using var writer = new StreamWriter(scriptFile);
+
+            writer.WriteLine("-- Check Constraint Recreation Script");
+            writer.WriteLine($"-- Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            writer.WriteLine($"-- Source: {checkBackupFile}");
+            writer.WriteLine($"-- Total Check Constraints: {checkConstraints.Count}");
+            writer.WriteLine();
+            writer.WriteLine("BEGIN TRANSACTION;");
+            writer.WriteLine();
+
+            foreach (var check in checkConstraints)
+            {
+                writer.WriteLine($"-- Recreating Check Constraint: {check.ConstraintName} on {check.SchemaName}.{check.TableName}");
+                writer.WriteLine(check.CreateStatement);
+                writer.WriteLine("GO");
+                writer.WriteLine();
+            }
+
+            writer.WriteLine("COMMIT TRANSACTION;");
+            writer.WriteLine();
+            writer.WriteLine($"-- Script completed. {checkConstraints.Count} check constraints defined.");
+
+            Console.WriteLine($"Check constraint recreation script generated: {scriptFile}");
+            Console.WriteLine($"Found {checkConstraints.Count} check constraints to recreate.");
+            Console.WriteLine();
+            Console.WriteLine("To apply these check constraints manually:");
+            Console.WriteLine($"  sqlcmd -S <server> -d <database> -i \"{scriptFile}\"");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error generating check constraint script: {ex.Message}");
+        }
+    }
+
+    private static string GetCheckBackupFileName(string stateFile)
+    {
+        var directory = Path.GetDirectoryName(stateFile) ?? ".";
+        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
+        return Path.Combine(directory, $"{fileNameWithoutExt}_check_constraints.json");
+    }
+
+    private static void GenerateConstraintRecreateScript(string stateFile)
+    {
+        var fkBackupFile = GetFkBackupFileName(stateFile);
+        var checkBackupFile = GetCheckBackupFileName(stateFile);
+
+        var hasFks = File.Exists(fkBackupFile);
+        var hasChecks = File.Exists(checkBackupFile);
+
+        if (!hasFks && !hasChecks)
+        {
+            Console.WriteLine("No constraint backup files found.");
+            Console.WriteLine($"Expected FK file: {fkBackupFile}");
+            Console.WriteLine($"Expected Check file: {checkBackupFile}");
+            Console.WriteLine("Run a migration first to generate the constraint backup files.");
+            return;
+        }
+
+        try
+        {
+            List<ForeignKeyInfo>? foreignKeys = null;
+            List<CheckConstraintInfo>? checkConstraints = null;
+
+            // Load FK constraints if backup exists
+            if (hasFks)
+            {
+                var fkJson = File.ReadAllText(fkBackupFile);
+                foreignKeys = System.Text.Json.JsonSerializer.Deserialize<List<ForeignKeyInfo>>(fkJson);
+            }
+
+            // Load Check constraints if backup exists
+            if (hasChecks)
+            {
+                var checkJson = File.ReadAllText(checkBackupFile);
+                checkConstraints = System.Text.Json.JsonSerializer.Deserialize<List<CheckConstraintInfo>>(checkJson);
+            }
+
+            var totalConstraints = (foreignKeys?.Count ?? 0) + (checkConstraints?.Count ?? 0);
+
+            if (totalConstraints == 0)
+            {
+                Console.WriteLine("No constraint definitions found in backup files.");
+                return;
+            }
+
+            var directory = Path.GetDirectoryName(stateFile) ?? ".";
+            var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
+            var scriptFile = Path.Combine(directory, $"{fileNameWithoutExt}_all_constraints.sql");
+
+            using var writer = new StreamWriter(scriptFile);
+
+            writer.WriteLine("-- ALL Constraints Recreation Script");
+            writer.WriteLine($"-- Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            writer.WriteLine($"-- FK Source: {(hasFks ? fkBackupFile : "None")}");
+            writer.WriteLine($"-- Check Source: {(hasChecks ? checkBackupFile : "None")}");
+            writer.WriteLine($"-- Total Constraints: {totalConstraints} ({foreignKeys?.Count ?? 0} FK + {checkConstraints?.Count ?? 0} Check)");
+            writer.WriteLine();
+            writer.WriteLine("BEGIN TRANSACTION;");
+            writer.WriteLine();
+
+            // Write Foreign Key constraints first
+            if (foreignKeys?.Count > 0)
+            {
+                writer.WriteLine("-- =====================================");
+                writer.WriteLine($"-- FOREIGN KEY CONSTRAINTS ({foreignKeys.Count})");
+                writer.WriteLine("-- =====================================");
+                writer.WriteLine();
+
+                foreach (var fk in foreignKeys)
+                {
+                    writer.WriteLine($"-- FK: {fk.ConstraintName} on {fk.ReferencingSchema}.{fk.ReferencingTable}");
+                    writer.WriteLine(fk.CreateStatement);
+                    writer.WriteLine("GO");
+                    writer.WriteLine();
+                }
+            }
+
+            // Write Check constraints second
+            if (checkConstraints?.Count > 0)
+            {
+                writer.WriteLine("-- =====================================");
+                writer.WriteLine($"-- CHECK CONSTRAINTS ({checkConstraints.Count})");
+                writer.WriteLine("-- =====================================");
+                writer.WriteLine();
+
+                foreach (var check in checkConstraints)
+                {
+                    writer.WriteLine($"-- Check: {check.ConstraintName} on {check.SchemaName}.{check.TableName}");
+                    writer.WriteLine(check.CreateStatement);
+                    writer.WriteLine("GO");
+                    writer.WriteLine();
+                }
+            }
+
+            writer.WriteLine("COMMIT TRANSACTION;");
+            writer.WriteLine();
+            writer.WriteLine($"-- Script completed. {totalConstraints} constraints defined ({foreignKeys?.Count ?? 0} FK + {checkConstraints?.Count ?? 0} Check).");
+
+            Console.WriteLine($"All constraints recreation script generated: {scriptFile}");
+            Console.WriteLine($"Found {totalConstraints} total constraints ({foreignKeys?.Count ?? 0} FK + {checkConstraints?.Count ?? 0} Check).");
+            Console.WriteLine();
+            Console.WriteLine("To apply all constraints manually:");
+            Console.WriteLine($"  sqlcmd -S <server> -d <database> -i \"{scriptFile}\"");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error generating constraint script: {ex.Message}");
+        }
+    }
 }
 
 class CommandLineOptions
@@ -281,7 +542,7 @@ class CommandLineOptions
     public bool ShowStatus { get; set; }
     public bool Reset { get; set; }
     public bool Resume { get; set; }
-    public bool GenerateFKScript { get; set; }
+    public bool GenerateConstraintScript { get; set; }
 }
 
 public class ForeignKeyInfo
@@ -295,5 +556,14 @@ public class ForeignKeyInfo
     public string ReferencedColumns { get; set; } = string.Empty;
     public string DeleteAction { get; set; } = string.Empty;
     public string UpdateAction { get; set; } = string.Empty;
+    public string CreateStatement { get; set; } = string.Empty;
+}
+
+public class CheckConstraintInfo
+{
+    public string ConstraintName { get; set; } = string.Empty;
+    public string SchemaName { get; set; } = string.Empty;
+    public string TableName { get; set; } = string.Empty;
+    public string Definition { get; set; } = string.Empty;
     public string CreateStatement { get; set; } = string.Empty;
 }
