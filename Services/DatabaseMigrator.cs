@@ -347,67 +347,7 @@ public class DatabaseMigrator
 
         return checkConstraints;
     }
-
-    [Obsolete]
-    private async Task DisableTableCheckConstraintsAsync(SqlConnection connection, TableInfo table, CancellationToken cancellationToken, SqlTransaction? transaction = null)
-    {
-        if (!table.HasCheckConstraints || table.CheckConstraints.Count == 0)
-        {
-            return;
-        }
-
-        _logger.LogDebug("Disabling {ConstraintCount} check constraints on table {Schema}.{TableName}",
-            table.CheckConstraints.Count, table.Schema, table.Name);
-
-        foreach (var constraint in table.CheckConstraints)
-        {
-            try
-            {
-                var disableQuery = $"ALTER TABLE [{constraint.SchemaName}].[{constraint.TableName}] NOCHECK CONSTRAINT [{constraint.ConstraintName}]";
-                await using var command = CreateCommand(disableQuery, connection, transaction);
-                await command.ExecuteNonQueryAsync(cancellationToken);
-
-                _logger.LogDebug("Disabled check constraint {ConstraintName} on {Schema}.{TableName}",
-                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to disable check constraint {ConstraintName} on {Schema}.{TableName}: {Error}",
-                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName, ex.Message);
-            }
-        }
-    }
-
-    [Obsolete]
-    private async Task EnableTableCheckConstraintsAsync(SqlConnection connection, TableInfo table, CancellationToken cancellationToken, SqlTransaction? transaction = null)
-    {
-        if (!table.HasCheckConstraints || table.CheckConstraints.Count == 0)
-        {
-            return;
-        }
-
-        _logger.LogDebug("Enabling {ConstraintCount} check constraints on table {Schema}.{TableName}",
-            table.CheckConstraints.Count, table.Schema, table.Name);
-
-        foreach (var constraint in table.CheckConstraints)
-        {
-            try
-            {
-                var enableQuery = $"ALTER TABLE [{constraint.SchemaName}].[{constraint.TableName}] CHECK CONSTRAINT [{constraint.ConstraintName}]";
-                await using var command = CreateCommand(enableQuery, connection, transaction);
-                await command.ExecuteNonQueryAsync(cancellationToken);
-
-                _logger.LogDebug("Enabled check constraint {ConstraintName} on {Schema}.{TableName}",
-                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to enable check constraint {ConstraintName} on {Schema}.{TableName}: {Error}",
-                    constraint.ConstraintName, constraint.SchemaName, constraint.TableName, ex.Message);
-            }
-        }
-    }
-
+    
     private async Task<HashSet<string>> GetAvailableMariaDbColumnsAsync(MySqlConnection connection, string tableName,
         CancellationToken cancellationToken)
     {
@@ -1058,117 +998,6 @@ public class DatabaseMigrator
         };
     }
 
-    [Obsolete]
-    private async Task DisableConstraintsGloballyAsync(CancellationToken cancellationToken)
-    {
-        _logger.LogInformation("Disabling ALL constraints globally for migration using sp_msforeachtable");
-
-        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        // NOTE: Check constraints are now handled by separate DropCheckConstraintsGloballyAsync call in main flow
-
-        const string disableOtherConstraintsQuery = @"EXEC sp_msforeachtable ""ALTER TABLE ? NOCHECK CONSTRAINT ALL""";
-
-        await using var disableOthersCommand = CreateCommand(disableOtherConstraintsQuery, connection);
-        await disableOthersCommand.ExecuteNonQueryAsync(cancellationToken);
-
-        const string verifyQuery = @"
-            SELECT
-                (SELECT COUNT(*) FROM sys.foreign_keys WHERE is_disabled = 0) as EnabledFKs,
-                (SELECT COUNT(*) FROM sys.check_constraints WHERE is_disabled = 0) as EnabledChecks";
-
-        await using var verifyCommand = CreateCommand(verifyQuery, connection);
-        await using var verifyReader = await verifyCommand.ExecuteReaderAsync(cancellationToken);
-
-        if (await verifyReader.ReadAsync(cancellationToken))
-        {
-            var enabledFKs = verifyReader.GetInt32(0);
-            var enabledChecks = verifyReader.GetInt32(1);
-
-            _logger.LogDebug(
-                "Constraint disable verification: {EnabledFKs} FK constraints still enabled, {EnabledChecks} check constraints still enabled",
-                enabledFKs, enabledChecks);
-
-            if (enabledFKs > 0 || enabledChecks > 0)
-            {
-                _logger.LogWarning("Some constraints are still enabled after disable attempt!");
-            }
-        }
-
-        _logger.LogInformation("Constraint disabling completed - ALL table constraints should now be disabled");
-    }
-
-    [Obsolete]
-    private async Task EnableConstraintsGloballyAsync(CancellationToken cancellationToken = default)
-    {
-        _logger.LogInformation("Re-enabling all constraints after migration completion (table-by-table with error handling)");
-
-        await using var connection = new SqlConnection(_config.SqlServer.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        // Get all tables that have unique constraints to enable (FK and Check handled separately)
-        const string getTablesWithConstraintsQuery = @"
-            SELECT DISTINCT
-                OBJECT_SCHEMA_NAME(parent_object_id) as SchemaName,
-                OBJECT_NAME(parent_object_id) as TableName
-            FROM sys.objects
-            WHERE type IN ('UQ') -- Only Unique constraints (FK and Check handled separately)
-            AND parent_object_id > 0
-            ORDER BY SchemaName, TableName";
-
-        var tablesWithConstraints = new List<(string Schema, string Table)>();
-
-        await using var getTablesCommand = CreateCommand(getTablesWithConstraintsQuery, connection);
-        await using var reader = await getTablesCommand.ExecuteReaderAsync(cancellationToken);
-
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            tablesWithConstraints.Add((reader.GetString(0), reader.GetString(1)));
-        }
-        await reader.CloseAsync();
-
-        _logger.LogInformation("Found {TableCount} tables with constraints to re-enable", tablesWithConstraints.Count);
-
-        var successCount = 0;
-        var failedTables = new List<(string Schema, string Table, string Error)>();
-
-        foreach (var (schema, table) in tablesWithConstraints)
-        {
-            try
-            {
-                var enableConstraintsQuery = $"ALTER TABLE [{schema}].[{table}] WITH CHECK CHECK CONSTRAINT ALL";
-                await using var enableCommand = CreateCommand(enableConstraintsQuery, connection);
-                await enableCommand.ExecuteNonQueryAsync(cancellationToken);
-                successCount++;
-            }
-            catch (Exception ex)
-            {
-                var errorMessage = ex.Message;
-                failedTables.Add((schema, table, errorMessage));
-                _logger.LogWarning(ex, "Failed to re-enable constraints on table {Schema}.{Table}: {ErrorMessage}",
-                    schema, table, errorMessage);
-            }
-        }
-
-        _logger.LogInformation("Constraint re-enabling completed: {SuccessCount} successful, {FailedCount} failed out of {TotalCount} tables",
-            successCount, failedTables.Count, tablesWithConstraints.Count);
-
-        if (failedTables.Count > 0)
-        {
-            _logger.LogWarning("Tables with constraint re-enabling failures:");
-            foreach (var (schema, table, error) in failedTables)
-            {
-                _logger.LogWarning("  - {Schema}.{Table}: {Error}", schema, table, error);
-            }
-            _logger.LogWarning("Migration completed successfully, but {FailedCount} tables have constraint issues that need manual review", failedTables.Count);
-        }
-        else
-        {
-            _logger.LogInformation("All table constraints re-enabled successfully");
-        }
-    }
-
     private async Task DropForeignKeysGloballyAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Collecting and dropping ALL foreign key constraints globally for migration");
@@ -1397,7 +1226,7 @@ public class DatabaseMigrator
     {
         try
         {
-            _logger.LogInformation("Disabling all check constraints globally for testing");
+            _logger.LogInformation("Disabling all check constraints globally");
 
             const string disableQuery = @"
                 DECLARE @sql NVARCHAR(MAX) = '';
