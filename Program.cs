@@ -2,7 +2,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using DbMigrator.Extensions;
 using DbMigrator.Models;
 using DbMigrator.Services;
 using Serilog;
@@ -109,9 +108,7 @@ class Program
             })
             .ConfigureServices((context, services) =>
             {
-                var expandedConfig = context.Configuration.ExpandEnvironmentVariables();
-
-                var migrationConfig = expandedConfig.Get<MigrationConfig>() ?? new MigrationConfig();
+                var migrationConfig = context.Configuration.Get<MigrationConfig>() ?? new MigrationConfig();
                 services.AddSingleton(migrationConfig);
                 services.AddScoped<DatabaseMigrator>();
                 services.AddSingleton<StatusLogger>();
