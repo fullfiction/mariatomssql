@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using DbMigrator.Models;
 using DbMigrator.Services;
+using DotNetEnv;
 using Serilog;
 
 namespace DbMigrator;
@@ -14,6 +15,7 @@ class Program
     {
         try
         {
+            Env.Load(options: LoadOptions.TraversePath());
             var host = CreateHostBuilder(args).Build();
 
             using var scope = host.Services.CreateScope();
