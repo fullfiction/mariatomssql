@@ -23,6 +23,8 @@ public class MigrationSettings
     public string StateFile { get; set; } = "migration_state.json";
     public bool DisableEnableIndexes { get; set; }
     public bool DisableEnableChecks { get; set; }
+    public bool DisableEnableForeignKeys { get; set; }
+    public bool DisableEnableTriggers { get; set; }
     public int CommandTimeoutSeconds { get; set; } = 300;
     public int ConnectionTimeoutSeconds { get; set; } = 30;
 }

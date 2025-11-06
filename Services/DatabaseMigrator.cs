@@ -47,15 +47,20 @@ public class DatabaseMigrator
 
             await SetContextInfoGloballyAsync(cancellationToken);
             _logger.LogInformation("Set context info globally for migration");
-            
-            await CheckForOrphanedFkBackupAsync(cancellationToken);
 
-            await DropForeignKeysGloballyAsync(cancellationToken);
-            _logger.LogDebug("Dropped all foreign key constraints globally before migration");
+            if (_config.Migration.DisableEnableForeignKeys)
+            {
+                await CheckForOrphanedFkBackupAsync(cancellationToken);
 
+                await DropForeignKeysGloballyAsync(cancellationToken);
+                _logger.LogDebug("Dropped all foreign key constraints globally before migration");
+            }
 
-            await DisableTriggersGloballyAsync(cancellationToken);
-            _logger.LogDebug("Disabled all triggers globally before migration");
+            if (_config.Migration.DisableEnableTriggers)
+            {
+                await DisableTriggersGloballyAsync(cancellationToken);
+                _logger.LogDebug("Disabled all triggers globally before migration");
+            }
 
             if (_config.Migration.DisableEnableIndexes)
             {
@@ -81,13 +86,18 @@ public class DatabaseMigrator
             CompleteMigration();
             await SaveMigrationStateAsync();
             _logger.LogInformation("Data migration completed successfully. Starting cleanup phase...");
-            
-            await RecreateForeignKeysGloballyAsync(cancellationToken);
-            _logger.LogDebug("Recreated all foreign key constraints globally after migration");
 
+            if (_config.Migration.DisableEnableForeignKeys)
+            {
+                await RecreateForeignKeysGloballyAsync(cancellationToken);
+                _logger.LogDebug("Recreated all foreign key constraints globally after migration");
+            }
 
-            await EnableTriggersGloballyAsync(cancellationToken);
-            _logger.LogDebug("Re-enabled all triggers globally after migration");
+            if (_config.Migration.DisableEnableTriggers)
+            {
+                await EnableTriggersGloballyAsync(cancellationToken);
+                _logger.LogDebug("Re-enabled all triggers globally after migration");
+            }
 
             if (_config.Migration.DisableEnableIndexes)
             {
@@ -108,10 +118,13 @@ public class DatabaseMigrator
         catch (Exception ex)
         {
             _logger.LogError(ex, "Migration failed");
-            
+
             try
             {
-                await EnableTriggersGloballyAsync(cancellationToken);
+                if (_config.Migration.DisableEnableTriggers)
+                {
+                    await EnableTriggersGloballyAsync(cancellationToken);
+                }
             }
             catch (Exception triggerEx)
             {
