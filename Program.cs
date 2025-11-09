@@ -3,7 +3,12 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using DbMigrator.Models;
+using DbMigrator.Models.Domain;
+using DbMigrator.Models.State;
 using DbMigrator.Services;
+using DbMigrator.Services.Common;
+using DbMigrator.Core.Interfaces;
+using DbMigrator.Models.Config;
 using DotNetEnv;
 using Serilog;
 
@@ -21,7 +26,10 @@ class Program
             using var scope = host.Services.CreateScope();
             var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
             var config = scope.ServiceProvider.GetRequiredService<MigrationConfig>();
-            var migrator = scope.ServiceProvider.GetRequiredService<DatabaseMigrator>();
+            var loggerFactory = scope.ServiceProvider.GetRequiredService<ILoggerFactory>();
+
+            // Create appropriate migrator based on direction
+            var migrator = MigrationFactory.CreateMigrator(config, loggerFactory);
 
             var options = ParseArguments(args);
 
@@ -57,14 +65,21 @@ class Program
                 config.Migration.ResumeMode = true;
                 logger.LogInformation("Resume mode enabled");
             }
+            else if (options.Migrate)
+            {
+                // Fresh migration - automatically reset state before starting
+                ResetMigrationState(config.Migration.StateFile);
+                logger.LogInformation("Starting fresh migration - state has been reset");
+            }
 
             if (options.GenerateConstraintScript)
             {
-                GenerateFkRecreateScript(config.Migration.StateFile);
+                GenerateFkRecreateScript(config);
                 return 0;
             }
 
-            logger.LogInformation("Starting MariaDB to SQL Server migration");
+            var directionDescription = MigrationFactory.GetDirectionDescription(config.Migration.Direction);
+            logger.LogInformation("Starting database migration: {Direction}", directionDescription);
 
             var cancellationTokenSource = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) =>
@@ -112,7 +127,6 @@ class Program
             {
                 var migrationConfig = context.Configuration.Get<MigrationConfig>() ?? new MigrationConfig();
                 services.AddSingleton(migrationConfig);
-                services.AddScoped<DatabaseMigrator>();
                 services.AddSingleton<StatusLogger>();
             });
 
@@ -121,11 +135,11 @@ class Program
         while (true)
         {
             Console.WriteLine();
-            Console.WriteLine("=== MariaDB to SQL Server Migration Tool ===");
-            Console.WriteLine();
+            Console.WriteLine("=== Database Migration Tool ===");
+            Console.WriteLine("    Supports MariaDB ⇄ SQL Server");
             Console.WriteLine("Please select an option:");
             Console.WriteLine();
-            Console.WriteLine("1. Start Migration     - Begin fresh database migration");
+            Console.WriteLine("1. Start Migration     - Begin fresh database migration (auto-resets state)");
             Console.WriteLine("2. Resume Migration    - Continue from previous interrupted migration");
             Console.WriteLine("3. Show Status         - Display current migration status");
             Console.WriteLine("4. Reset State         - Reset migration state and delete all generated files");
@@ -228,22 +242,24 @@ class Program
 
     static void ShowHelp()
     {
-        Console.WriteLine("MariaDB to SQL Server Migration Tool (.NET Core)");
+        Console.WriteLine("Database Migration Tool (.NET Core)");
+        Console.WriteLine("Supports bidirectional migration: MariaDB ⇄ SQL Server");
         Console.WriteLine();
         Console.WriteLine("Usage: DbMigrator [options]");
         Console.WriteLine();
         Console.WriteLine("Note: Run without arguments for interactive menu");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --migrate, -m                 Show this help message");
+        Console.WriteLine("  --migrate, -m                 Start fresh migration (auto-resets state)");
         Console.WriteLine("  --help, -h                    Show this help message");
         Console.WriteLine("  --status, -s                  Show migration status");
-        Console.WriteLine("  --reset                       Reset migration state and delete all generated files (start fresh)");
+        Console.WriteLine("  --reset                       Reset migration state and delete all generated files");
         Console.WriteLine("  --resume, -r                  Resume from previous migration");
         Console.WriteLine("  --recreate-constraints, -rc   Generate SQL script to recreate ALL constraints FK from backup files");
         Console.WriteLine();
         Console.WriteLine("Configuration:");
         Console.WriteLine("  Edit appsettings.json to configure database connections and migration settings");
+        Console.WriteLine("  Set Migration.Direction to 'MariaDbToSqlServer' or 'SqlServerToMariaDb'");
         Console.WriteLine();
     }
 
@@ -305,21 +321,29 @@ class Program
             deletedFiles.Add(stateFile);
         }
 
-        // Delete foreign keys backup JSON file
-        var fkBackupFile = GetFkBackupFileName(stateFile);
-        if (File.Exists(fkBackupFile))
-        {
-            File.Delete(fkBackupFile);
-            deletedFiles.Add(fkBackupFile);
-        }
-        
-        // Delete generated SQL script files
+        // Delete foreign keys backup JSON files (both directions)
         var directory = Path.GetDirectoryName(stateFile) ?? ".";
         var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
+        var fkBackupFiles = new[]
+        {
+            Path.Combine(directory, $"{fileNameWithoutExt}_sqlserver_foreign_keys.json"),
+            Path.Combine(directory, $"{fileNameWithoutExt}_mariadb_foreign_keys.json")
+        };
 
+        foreach (var fkBackupFile in fkBackupFiles)
+        {
+            if (File.Exists(fkBackupFile))
+            {
+                File.Delete(fkBackupFile);
+                deletedFiles.Add(fkBackupFile);
+            }
+        }
+
+        // Delete generated SQL script files
         var sqlFiles = new[]
         {
-            Path.ChangeExtension(fkBackupFile, ".sql"),
+            Path.Combine(directory, $"{fileNameWithoutExt}_sqlserver_foreign_keys.sql"),
+            Path.Combine(directory, $"{fileNameWithoutExt}_mariadb_foreign_keys.sql"),
             Path.Combine(directory, $"{fileNameWithoutExt}_all_constraints.sql")
         };
 
@@ -344,14 +368,16 @@ class Program
         }
     }
     
-    private static void GenerateFkRecreateScript(string stateFile)
+    private static void GenerateFkRecreateScript(MigrationConfig config)
     {
-        var fkBackupFile = GetFkBackupFileName(stateFile);
+        var direction = config.Migration.Direction;
+        var stateFile = config.Migration.StateFile;
+        var fkBackupFile = GetFkBackupFileName(stateFile, direction);
 
         if (!File.Exists(fkBackupFile))
         {
             Console.WriteLine($"No foreign key backup file found at: {fkBackupFile}");
-            Console.WriteLine("Run a migration first to generate the FK backup file.");
+            Console.WriteLine($"Run a {GetDirectionName(direction)} migration first to generate the FK backup file.");
             return;
         }
 
@@ -369,32 +395,56 @@ class Program
             var scriptFile = Path.ChangeExtension(fkBackupFile, ".sql");
             using var writer = new StreamWriter(scriptFile);
 
-            writer.WriteLine("-- Foreign Key Recreation Script");
+            var dbType = direction == MigrationDirection.MariaDbToSqlServer ? "SQL Server" : "MariaDB";
+            var useGo = direction == MigrationDirection.MariaDbToSqlServer;
+
+            writer.WriteLine($"-- {dbType} Foreign Key Recreation Script");
             writer.WriteLine($"-- Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             writer.WriteLine($"-- Source: {fkBackupFile}");
             writer.WriteLine($"-- Total FK Constraints: {foreignKeys.Count}");
             writer.WriteLine();
-            writer.WriteLine("BEGIN TRANSACTION;");
-            writer.WriteLine();
+
+            if (useGo)
+            {
+                writer.WriteLine("BEGIN TRANSACTION;");
+                writer.WriteLine();
+            }
 
             foreach (var fk in foreignKeys)
             {
                 writer.WriteLine(
                     $"-- Recreating FK: {fk.ConstraintName} on {fk.ReferencingSchema}.{fk.ReferencingTable}");
-                writer.WriteLine(fk.CreateStatement);
-                writer.WriteLine("GO");
+                writer.WriteLine(fk.CreateStatement + ";");
+
+                if (useGo)
+                {
+                    writer.WriteLine("GO");
+                }
+
                 writer.WriteLine();
             }
 
-            writer.WriteLine("COMMIT TRANSACTION;");
-            writer.WriteLine();
+            if (useGo)
+            {
+                writer.WriteLine("COMMIT TRANSACTION;");
+                writer.WriteLine();
+            }
+
             writer.WriteLine($"-- Script completed. {foreignKeys.Count} foreign key constraints defined.");
 
             Console.WriteLine($"Foreign key recreation script generated: {scriptFile}");
             Console.WriteLine($"Found {foreignKeys.Count} foreign key constraints to recreate.");
             Console.WriteLine();
             Console.WriteLine("To apply these foreign keys manually:");
-            Console.WriteLine($"  sqlcmd -S <server> -d <database> -i \"{scriptFile}\"");
+
+            if (useGo)
+            {
+                Console.WriteLine($"  sqlcmd -S <server> -d <database> -i \"{scriptFile}\"");
+            }
+            else
+            {
+                Console.WriteLine($"  mysql -h <host> -u <user> -p <database> < \"{scriptFile}\"");
+            }
         }
         catch (Exception ex)
         {
@@ -402,11 +452,26 @@ class Program
         }
     }
 
-    private static string GetFkBackupFileName(string stateFile)
+    private static string GetDirectionName(MigrationDirection direction)
+    {
+        return direction switch
+        {
+            MigrationDirection.MariaDbToSqlServer => "MariaDB → SQL Server",
+            MigrationDirection.SqlServerToMariaDb => "SQL Server → MariaDB",
+            _ => "Unknown"
+        };
+    }
+
+    private static string GetFkBackupFileName(string stateFile, MigrationDirection direction)
     {
         var directory = Path.GetDirectoryName(stateFile) ?? ".";
         var fileNameWithoutExt = Path.GetFileNameWithoutExtension(stateFile);
-        return Path.Combine(directory, $"{fileNameWithoutExt}_foreign_keys.json");
+
+        var suffix = direction == MigrationDirection.MariaDbToSqlServer
+            ? "_sqlserver_foreign_keys.json"
+            : "_mariadb_foreign_keys.json";
+
+        return Path.Combine(directory, $"{fileNameWithoutExt}{suffix}");
     }
     
 }

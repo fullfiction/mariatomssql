@@ -27,3 +27,4 @@ secrets.json
 *.suo
 
 CLAUDE_SESSION_SUMMARY.md
+ARCHITECTURE.md
