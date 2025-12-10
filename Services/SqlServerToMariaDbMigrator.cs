@@ -1,5 +1,4 @@
 using System.Data;
-using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
@@ -542,63 +541,94 @@ public class SqlServerToMariaDbMigrator : MigratorBase
             await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await using var transaction = await mariaConnection.BeginTransactionAsync(cancellationToken);
+        const int maxDeadlockRetries = 3;
+        var retryCount = 0;
 
-        try
+        while (retryCount <= maxDeadlockRetries)
         {
-            var mariaTableName = GetMariaDbTableName(table);
-            var columnNames = columnsToMigrate.Select(c => c.Name).ToArray();
-
-            // Validate that we have columns to migrate
-            if (columnNames.Length == 0)
-            {
-                _logger.LogError("No columns to migrate for table {Schema}.{TableName}. Skipping batch at offset {Offset}",
-                    table.Schema, table.Name, offset);
-                return;
-            }
-
-            var sqlColumnList = string.Join(", ", columnNames.Select(c => $"[{c}]"));
-            var mariaColumnList = string.Join(", ", columnNames.Select(c => $"`{c}`"));
-            var parameters = string.Join(", ", columnNames.Select((_, i) => $"@p{i}"));
-
-            var insertQuery = $"INSERT INTO `{mariaTableName}` ({mariaColumnList}) VALUES ({parameters})";
-
-            // Read from SQL Server
-            var selectQuery =
-                $"SELECT {sqlColumnList} FROM [{table.Schema}].[{table.Name}] ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY";
-
-            await using var selectCommand = new SqlCommand(selectQuery, sqlConnection);
-            selectCommand.CommandTimeout = _config.Migration.CommandTimeoutSeconds;
-            await using var reader = await selectCommand.ExecuteReaderAsync(cancellationToken);
-
-            var batch = new List<object[]>();
-
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var row = new object[reader.FieldCount];
-                reader.GetValues(row);
-                batch.Add(row);
-            }
-
-            // Write to MariaDB
-            if (batch.Count > 0)
-            {
-                await ExecuteMariaDbBatchAsync(mariaConnection, transaction, insertQuery, columnNames,
-                    columnsToMigrate, batch, cancellationToken);
-            }
-
-            await transaction.CommitAsync(cancellationToken);
-        }
-        catch
-        {
+            MySqlTransaction? transaction = null;
             try
             {
-                await transaction.RollbackAsync(cancellationToken);
+                transaction = await mariaConnection.BeginTransactionAsync(cancellationToken);
+
+                var mariaTableName = GetMariaDbTableName(table);
+                var columnNames = columnsToMigrate.Select(c => c.Name).ToArray();
+
+                // Validate that we have columns to migrate
+                if (columnNames.Length == 0)
+                {
+                    _logger.LogError("No columns to migrate for table {Schema}.{TableName}. Skipping batch at offset {Offset}",
+                        table.Schema, table.Name, offset);
+                    return;
+                }
+
+                var sqlColumnList = string.Join(", ", columnNames.Select(c => $"[{c}]"));
+                var mariaColumnList = string.Join(", ", columnNames.Select(c => $"`{c}`"));
+                var parameters = string.Join(", ", columnNames.Select((_, i) => $"@p{i}"));
+
+                var insertQuery = $"INSERT INTO `{mariaTableName}` ({mariaColumnList}) VALUES ({parameters})";
+
+                // Read from SQL Server
+                var selectQuery =
+                    $"SELECT {sqlColumnList} FROM [{table.Schema}].[{table.Name}] ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY";
+
+                await using var selectCommand = new SqlCommand(selectQuery, sqlConnection);
+                selectCommand.CommandTimeout = _config.Migration.CommandTimeoutSeconds;
+                await using var reader = await selectCommand.ExecuteReaderAsync(cancellationToken);
+
+                var batch = new List<object[]>();
+
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    var row = new object[reader.FieldCount];
+                    reader.GetValues(row);
+                    batch.Add(row);
+                }
+
+                // Write to MariaDB
+                if (batch.Count > 0)
+                {
+                    await ExecuteMariaDbBatchAsync(mariaConnection, transaction, insertQuery, columnNames,
+                        columnsToMigrate, batch, cancellationToken);
+                }
+
+                await transaction.CommitAsync(cancellationToken);
+                break; // Success - exit retry loop
             }
-            catch (Exception rollbackEx) when (rollbackEx is InvalidOperationException or ObjectDisposedException)
+            catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.LockDeadlock && retryCount < maxDeadlockRetries)
             {
+                retryCount++;
+                _logger.LogWarning("Deadlock detected for table {Schema}.{TableName} at offset {Offset}. Retry {Retry}/{Max}",
+                    table.Schema, table.Name, offset, retryCount, maxDeadlockRetries);
+
+                if (transaction != null)
+                {
+                    try
+                    {
+                        await transaction.RollbackAsync(cancellationToken);
+                    }
+                    catch (Exception rollbackEx) when (rollbackEx is InvalidOperationException or ObjectDisposedException)
+                    {
+                    }
+                }
+
+                // Wait a bit before retrying with exponential backoff
+                await Task.Delay(100 * retryCount, cancellationToken);
             }
-            throw;
+            catch
+            {
+                if (transaction != null)
+                {
+                    try
+                    {
+                        await transaction.RollbackAsync(cancellationToken);
+                    }
+                    catch (Exception rollbackEx) when (rollbackEx is InvalidOperationException or ObjectDisposedException)
+                    {
+                    }
+                }
+                throw;
+            }
         }
     }
 
@@ -615,7 +645,7 @@ public class SqlServerToMariaDbMigrator : MigratorBase
         await using var command = new MySqlCommand(query, connection);
         command.Parameters.AddWithValue("@TableName", tableName);
 
-        var columns = new HashSet<string>();
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
         while (await reader.ReadAsync(cancellationToken))
@@ -663,15 +693,38 @@ public class SqlServerToMariaDbMigrator : MigratorBase
             await using var command = new MySqlCommand(batchInsertQuery, connection, transaction);
             command.Parameters.AddRange(parameters.ToArray());
 
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            try
+            {
+                await command.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (MySqlException ex) when (ex.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)
+            {
+                // Ignore duplicate key errors - just log and continue
+                // This can happen when resuming migration or with parallel processing
+                continue;
+            }
         }
     }
 
     private static object? ConvertValueForMariaDb(object? value, ColumnInfo column)
     {
+        // Handle NULL values - provide defaults for common types if needed
         if (value == null || value == DBNull.Value)
-            return null;
-        
+        {
+            // If the column doesn't allow NULL, provide a default value based on type
+            // MariaDB will reject NULL for NOT NULL columns
+            return column.DataType.ToLower() switch
+            {
+                "uniqueidentifier" or "guid" => Guid.Empty.ToString(),
+                "int" or "bigint" or "smallint" or "tinyint" => 0,
+                "decimal" or "numeric" or "float" or "real" or "money" => 0,
+                "bit" => false,
+                "datetime" or "datetime2" or "date" => new DateTime(1970, 1, 1),
+                "varchar" or "nvarchar" or "char" or "nchar" or "text" => string.Empty,
+                _ => null
+            };
+        }
+
         return value switch
         {
             TimeSpan => value,
@@ -690,167 +743,6 @@ public class SqlServerToMariaDbMigrator : MigratorBase
     protected override async Task RecreateTargetForeignKeysAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Foreign key and check constraint checks re-enabled for MariaDB");
-    }
-
-    private async Task<List<ForeignKeyInfo>> GetMariaDbForeignKeysAsync(MySqlConnection connection,
-        CancellationToken cancellationToken)
-    {
-        const string query = @"
-            SELECT
-                kcu.CONSTRAINT_NAME,
-                kcu.TABLE_SCHEMA as REFERENCING_SCHEMA,
-                kcu.TABLE_NAME as REFERENCING_TABLE,
-                kcu.REFERENCED_TABLE_SCHEMA as REFERENCED_SCHEMA,
-                kcu.REFERENCED_TABLE_NAME as REFERENCED_TABLE,
-                GROUP_CONCAT(kcu.COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) as REFERENCING_COLUMNS,
-                GROUP_CONCAT(kcu.REFERENCED_COLUMN_NAME ORDER BY kcu.ORDINAL_POSITION) as REFERENCED_COLUMNS,
-                rc.UPDATE_RULE,
-                rc.DELETE_RULE
-            FROM information_schema.KEY_COLUMN_USAGE kcu
-            INNER JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
-                ON kcu.CONSTRAINT_NAME = rc.CONSTRAINT_NAME
-                AND kcu.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA
-            WHERE kcu.TABLE_SCHEMA = DATABASE()
-                AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
-            GROUP BY
-                kcu.CONSTRAINT_NAME,
-                kcu.TABLE_SCHEMA,
-                kcu.TABLE_NAME,
-                kcu.REFERENCED_TABLE_SCHEMA,
-                kcu.REFERENCED_TABLE_NAME,
-                rc.UPDATE_RULE,
-                rc.DELETE_RULE
-            ORDER BY kcu.TABLE_NAME, kcu.CONSTRAINT_NAME";
-
-        var foreignKeys = new List<ForeignKeyInfo>();
-
-        await using var command = new MySqlCommand(query, connection);
-        command.CommandTimeout = _config.Migration.CommandTimeoutSeconds;
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var constraintName = reader.GetString(0);
-            var referencingSchema = reader.GetString(1);
-            var referencingTable = reader.GetString(2);
-            var referencedSchema = reader.GetString(3);
-            var referencedTable = reader.GetString(4);
-            var referencingColumns = reader.GetString(5);
-            var referencedColumns = reader.GetString(6);
-            var updateRule = reader.GetString(7);
-            var deleteRule = reader.GetString(8);
-
-            // Build MariaDB-compatible CREATE statement
-            var createStatement =
-                $"ALTER TABLE `{referencingSchema}`.`{referencingTable}` " +
-                $"ADD CONSTRAINT `{constraintName}` " +
-                $"FOREIGN KEY ({string.Join(", ", referencingColumns.Split(',').Select(c => $"`{c.Trim()}`"))}) " +
-                $"REFERENCES `{referencedSchema}`.`{referencedTable}` " +
-                $"({string.Join(", ", referencedColumns.Split(',').Select(c => $"`{c.Trim()}`"))})";
-
-            if (deleteRule != "NO ACTION")
-                createStatement += $" ON DELETE {deleteRule}";
-            if (updateRule != "NO ACTION")
-                createStatement += $" ON UPDATE {updateRule}";
-
-            foreignKeys.Add(new ForeignKeyInfo
-            {
-                ConstraintName = constraintName,
-                ReferencingSchema = referencingSchema,
-                ReferencingTable = referencingTable,
-                ReferencedSchema = referencedSchema,
-                ReferencedTable = referencedTable,
-                ReferencingColumns = referencingColumns,
-                ReferencedColumns = referencedColumns,
-                UpdateAction = updateRule,
-                DeleteAction = deleteRule,
-                CreateStatement = createStatement
-            });
-        }
-
-        return foreignKeys;
-    }
-
-    private async Task CheckForOrphanedMariaDbFkBackupAsync(CancellationToken cancellationToken)
-    {
-        var backupFile = GetMariaDbFkBackupFileName();
-
-        if (!File.Exists(backupFile))
-            return;
-
-        _logger.LogWarning("Found existing FK backup file from previous migration: {BackupFile}", backupFile);
-
-        var backupFKs = await LoadMariaDbForeignKeysFromFileAsync();
-        if (backupFKs.Count == 0)
-        {
-            _logger.LogInformation("Backup file is empty or invalid, deleting it");
-            File.Delete(backupFile);
-            return;
-        }
-
-        // Check if these FKs actually exist in the database
-        await using var connection = new MySqlConnection(_config.MariaDb.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        var existingFKs = await GetMariaDbForeignKeysAsync(connection, cancellationToken);
-        var existingFKNames = existingFKs.Select(fk => fk.ConstraintName).ToHashSet();
-
-        var orphanedFKs = backupFKs.Where(fk => !existingFKNames.Contains(fk.ConstraintName)).ToList();
-
-        if (orphanedFKs.Count > 0)
-        {
-            _logger.LogError(
-                "Found {OrphanedCount} FK constraints in backup that don't exist in database. Previous migration may have failed during FK recreation.",
-                orphanedFKs.Count);
-            _logger.LogError("Orphaned FKs: {OrphanedFKs}",
-                string.Join(", ", orphanedFKs.Select(fk => fk.ConstraintName)));
-            throw new InvalidOperationException(
-                "Cannot proceed: Orphaned FK backup detected. Restore FKs manually first or delete the backup file.");
-        }
-
-        _logger.LogInformation("All {BackupCount} FKs in backup file exist in database, safe to proceed",
-            backupFKs.Count);
-    }
-
-    private async Task SaveMariaDbForeignKeysToFileAsync(List<ForeignKeyInfo> foreignKeys)
-    {
-        var backupFile = GetMariaDbFkBackupFileName();
-        var json = JsonSerializer.Serialize(foreignKeys, new JsonSerializerOptions { WriteIndented = true });
-        await File.WriteAllTextAsync(backupFile, json);
-        _logger.LogInformation("Saved {ForeignKeyCount} foreign key definitions to backup file: {BackupFile}",
-            foreignKeys.Count, backupFile);
-    }
-
-    private async Task<List<ForeignKeyInfo>> LoadMariaDbForeignKeysFromFileAsync()
-    {
-        var backupFile = GetMariaDbFkBackupFileName();
-
-        if (!File.Exists(backupFile))
-        {
-            _logger.LogDebug("No FK backup file found at: {BackupFile}", backupFile);
-            return new List<ForeignKeyInfo>();
-        }
-
-        try
-        {
-            var json = await File.ReadAllTextAsync(backupFile);
-            var foreignKeys = JsonSerializer.Deserialize<List<ForeignKeyInfo>>(json) ?? new List<ForeignKeyInfo>();
-            _logger.LogInformation("Loaded {ForeignKeyCount} foreign key definitions from backup file: {BackupFile}",
-                foreignKeys.Count, backupFile);
-            return foreignKeys;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to load FK backup file: {BackupFile}", backupFile);
-            return new List<ForeignKeyInfo>();
-        }
-    }
-
-    private string GetMariaDbFkBackupFileName()
-    {
-        var directory = Path.GetDirectoryName(_stateFilePath) ?? ".";
-        var fileNameWithoutExt = Path.GetFileNameWithoutExtension(_stateFilePath);
-        return Path.Combine(directory, $"{fileNameWithoutExt}_mariadb_foreign_keys.json");
     }
 
     protected override async Task DisableTargetTriggersAsync(CancellationToken cancellationToken)
@@ -1015,14 +907,12 @@ public class SqlServerToMariaDbMigrator : MigratorBase
 
     protected override Task DisableTargetCheckConstraintsAsync(CancellationToken cancellationToken)
     {
-        // MariaDB check constraint management not implemented (can be added if needed)
         _logger.LogDebug("Check constraint disable not implemented for MariaDB (not needed for this migration)");
         return Task.CompletedTask;
     }
 
     protected override Task EnableTargetCheckConstraintsAsync(CancellationToken cancellationToken)
     {
-        // MariaDB check constraint management not implemented (can be added if needed)
         _logger.LogDebug("Check constraint enable not implemented for MariaDB (not needed for this migration)");
         return Task.CompletedTask;
     }

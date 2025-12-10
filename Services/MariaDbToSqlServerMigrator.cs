@@ -256,7 +256,7 @@ public class MariaDbToSqlServerMigrator : MigratorBase
         command.Parameters.AddWithValue("@TableName", tableName);
         command.CommandTimeout = _config.Migration.CommandTimeoutSeconds;
 
-        var columns = new HashSet<string>();
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
         while (await reader.ReadAsync(cancellationToken))
