@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
 using DbMigrator.Models;
+using DbMigrator.Models.Domain;
+using DbMigrator.Models.State;
 using System.Text.Json;
 
 namespace DbMigrator.Services;
@@ -34,13 +36,23 @@ public class StatusLogger
             var completed = migrationState.CompletedTables.Count;
             var failed = migrationState.FailedTables.Count;
             var skipped = migrationState.SkippedTables.Count;
+            var inProgress = migrationState.CurrentTables.Count;
             var processed = completed + failed + skipped;
             var total = migrationState.TotalTablesToProcess;
 
+            // Don't show 100% if there are still tables in progress
+            var actualProcessed = inProgress > 0 ? processed : processed;
             var progress = total > 0 ? Math.Min(100, processed * 100 / total) : 0;
+
+            // Cap at 99% if tables are still running
+            if (inProgress > 0 && progress >= 100)
+            {
+                progress = 99;
+            }
+
             var elapsed = DateTime.UtcNow - migrationState.StartedAt;
 
-            var actualTotal = Math.Max(total, processed);
+            var actualTotal = Math.Max(total, processed + inProgress);
 
             _logger.LogInformation("Migration Status: {Progress}% ({Processed}/{Total}) | ✓ {Completed} ✗ {Failed} ⊘ {Skipped} | Elapsed: {Elapsed} | Rows: {TotalRows:N0}",
                 progress, processed, actualTotal, completed, failed, skipped, elapsed.ToString(@"hh\:mm\:ss"), migrationState.TotalRowsMigrated);

@@ -1,4 +1,4 @@
-namespace DbMigrator.Models;
+namespace DbMigrator.Models.State;
 
 public class MigrationState
 {

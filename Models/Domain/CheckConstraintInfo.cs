@@ -1,4 +1,4 @@
-namespace DbMigrator.Models;
+namespace DbMigrator.Models.Domain;
 
 public class CheckConstraintInfo
 {
